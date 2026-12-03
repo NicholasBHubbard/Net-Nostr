@@ -3,6 +3,8 @@ Unreleased
   - Restore NIP-19 encoding of nprofile, nevent, and naddr identifiers
     longer than 90 characters with Bitcoin::Crypto 4.006. The original
     Bech32 checksum and 5000-character limit are preserved.
+  - Restore NIP-49 encrypt_private_key with Bitcoin::Crypto 4.006.
+    It can again emit the full 162-character ncryptsec string.
 
 1.002002   2026-09-16
 
