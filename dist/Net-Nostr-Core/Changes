@@ -1,4 +1,4 @@
-Unreleased
+1.002003   2026-12-03
 
   - Restore NIP-19 encoding of nprofile, nevent, and naddr identifiers
     longer than 90 characters with Bitcoin::Crypto 4.006. The original
