@@ -53,7 +53,9 @@ subtest 'NIP-49: spec ncryptsec vector in both directions' => sub {
         pack('H*', '52d7c3f8580e7b41953381e5bc49646b'),
         pack('H*', 'c33f02a7dcaac8bdd8da23cd449783240b6ebc12edeea7bf'),
     );
-    local *Net::Nostr::KeyEncrypt::random_bytes = sub ($) { shift @salt_and_nonce };
+    my $mock = mock 'Net::Nostr::KeyEncrypt' => (
+        override => [random_bytes => sub ($) { shift @salt_and_nonce }],
+    );
     my $encoded = encrypt_private_key(
         privkey_hex => $expected, password => 'nostr', log_n => 16, key_security => 0x00,
     );
