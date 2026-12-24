@@ -921,32 +921,66 @@ sub _auth_may_help {
     return 0;
 }
 
-# Apply authorization before per-filter limits and union the results. Backends
-# must honor an absent limit by returning the complete matching stored set.
-sub _query_visible {
-    my ($self, $conn_id, $filters, $ignore_limits) = @_;
-    my (%selected, %available);
+# Optional query_cursor returns a next-event callback (undef at EOF).
+# As for query, require unique results in created_at DESC, id ASC order.
+sub _candidate_cursor {
+    my ($self, $filter) = @_;
+    my $hash = $filter->to_hash;
+    delete $hash->{limit};
+    my $all = Net::Nostr::Filter->new(%$hash);
+    my $store = $self->store;
+    return $store->query_cursor($all) if $store->can('query_cursor');
+    my $rows = $store->query([$all]);
+    my $i = 0;
+    return sub { $rows->[$i++] };
+}
+
+# Merge one head per filter. Charge every matching filter independently,
+# but emit only once. An omitted event implies 'more' only if no filter
+# selected it, even when one filter reached its limit much earlier.
+sub _each_visible {
+    my ($self, $conn_id, $filters, $ignore_limits, $emit) = @_;
+    my $hints = !$ignore_limits && $self->eose_hints;
+    my @streams;
     for my $filter (@$filters) {
-        my $hash = $filter->to_hash;
-        delete $hash->{limit};
-        my $all = $self->store->query([Net::Nostr::Filter->new(%$hash)]);
-        my @visible = grep { $self->_can_read($conn_id, $_) } @$all;
-        $available{$_->id} = 1 for @visible;
         my $limit = $ignore_limits ? undef : $filter->limit;
-        my $n = defined($limit) && $limit < @visible ? $limit : scalar @visible;
-        if (!$ignore_limits && $self->eose_hints && $n > 0) {
-            my $boundary = $visible[$n - 1]->created_at;
-            while ($n < @visible && $visible[$n]->created_at == $boundary
-                && (!defined($self->max_limit) || $n < $self->max_limit)) {
-                $n++;
-            }
+        next if !$hints && defined($limit) && !$limit;
+        my $next = $self->_candidate_cursor($filter);
+        push @streams, { next => $next, head => $next->(), limit => $limit, n => 0 };
+    }
+    my $more = 0;
+    while (@streams = grep { defined $_->{head} } @streams) {
+        my $event = $streams[0]{head};
+        for my $stream (@streams) {
+            my $head = $stream->{head};
+            $event = $head if $head->created_at > $event->created_at
+                || ($head->created_at == $event->created_at && $head->id lt $event->id);
         }
-        for my $i (0 .. $n - 1) {
-            $selected{$visible[$i]->id} = $visible[$i];
+        my @matching = grep { $_->{head}->id eq $event->id } @streams;
+        if ($self->_can_read($conn_id, $event)) {
+            my $selected = 0;
+            for my $s (@matching) {
+                if (!defined($s->{limit}) || $s->{n} < $s->{limit}
+                    || ($hints && defined($s->{boundary}) && $s->{boundary} == $event->created_at
+                        && (!defined($self->max_limit) || $s->{n} < $self->max_limit))) {
+                    $selected = 1;
+                    $s->{n}++;
+                    $s->{boundary} = $event->created_at;
+                }
+                else {
+                    $s->{done} = 1;
+                }
+            }
+            if ($selected) { $emit->($event) }
+            else { $more = 1 }
+        }
+        for my $s (@matching) {
+            my $full = defined($s->{limit}) && $s->{n} >= $s->{limit};
+            my $done = (!$hints && $full) || ($more && $s->{done});
+            $s->{head} = $done ? undef : $s->{next}->();
         }
     }
-    my @results = sort { $b->created_at <=> $a->created_at || $a->id cmp $b->id } values %selected;
-    return (\@results, scalar(keys %selected) < scalar(keys %available));
+    return $more;
 }
 
 sub _handle_req {
@@ -994,11 +1028,10 @@ sub _handle_req {
     $self->_subscriptions->{$conn_id}{$sub_id} = \@filters;
     $self->_add_to_sub_index($conn_id, $sub_id, \@filters);
 
-    my ($results, $more) = $self->_query_visible($conn_id, \@filters);
-
-    for my $event (@$results) {
+    my $more = $self->_each_visible($conn_id, \@filters, 0, sub {
+        my ($event) = @_;
         $conn->send(Net::Nostr::Message->new(type => 'EVENT', subscription_id => $sub_id, event => $event)->serialize);
-    }
+    });
 
     my @hints;
     if ($self->eose_hints) {
@@ -1021,8 +1054,8 @@ sub _handle_count {
         return;
     }
 
-    my ($visible) = $self->_query_visible($conn_id, \@filters, 1);
-    my $count = scalar @$visible;
+    my $count = 0;
+    $self->_each_visible($conn_id, \@filters, 1, sub { $count++ });
 
     $conn->send(Net::Nostr::Message->new(
         type => 'COUNT', subscription_id => $sub_id, count => $count,
@@ -1054,10 +1087,10 @@ sub _handle_neg_open {
     my $unlimited_filter = Net::Nostr::Filter->new(%$filter_hash);
 
     my $ne = Net::Nostr::Negentropy->new;
-    my ($events) = $self->_query_visible($conn_id, [$unlimited_filter], 1);
-    for my $ev (@$events) {
+    $self->_each_visible($conn_id, [$unlimited_filter], 1, sub {
+        my ($ev) = @_;
         $ne->add_item($ev->created_at, $ev->id);
-    }
+    });
     $ne->seal;
 
     my ($response, $have, $need) = eval { $ne->reconcile($msg->neg_msg) };
@@ -1363,6 +1396,15 @@ C<ssl_cert_file>. Default: C<undef>. If set, C<ssl_cert_file> is required.
 interface as L<Net::Nostr::RelayStore> (duck-typed). When provided,
 C<max_events> is ignored (configure it on the store directly). Default: a new
 L<Net::Nostr::RelayStore> instance.
+
+Stores may implement C<query_cursor($filter)> for bounded candidate reads.
+The relay supplies one filter without a limit. Return a code reference that
+returns the next matching event or undef at exhaustion. Yield each ID once,
+ordered by descending created_at then ascending ID. Multiple cursors may be
+active together and abandoned early; release resources on destruction.
+The relay applies authorization and limits. Without this method it uses
+C<query> and materializes the matches. Socket buffering and Negentropy's
+reconciliation set are separate from candidate storage.
 
 Queries without a limit must return the complete matching stored set, ordered
 by descending timestamp and ascending ID. The relay applies owner visibility
