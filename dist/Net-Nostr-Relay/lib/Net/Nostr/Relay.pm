@@ -1050,6 +1050,31 @@ sub _pop_event {
     return $event;
 }
 
+sub each_visible {
+    my $self = shift;
+    my %args = Net::Nostr::_ConstructorArgs::normalize(@_);
+    my $conn_id = delete $args{connection_id};
+    my $filters = delete $args{filters};
+    my $emit = delete $args{emit};
+    my $ignore = exists $args{ignore_limits} ? delete $args{ignore_limits} : 0;
+    croak 'unknown argument(s): ' . join(', ', sort keys %args) if keys %args;
+    croak 'connection_id must be a non-empty string'
+        if defined($conn_id) && (ref($conn_id) || !length($conn_id));
+    croak 'filters must be a non-empty array of Net::Nostr::Filter objects'
+        unless ref($filters) eq 'ARRAY' && @$filters
+            && !grep { !blessed($_) || !$_->isa('Net::Nostr::Filter') } @$filters;
+    croak 'emit must be a code reference' unless ref($emit) eq 'CODE';
+    croak 'ignore_limits must be 0 or 1'
+        unless defined $ignore && !ref($ignore) && $ignore =~ /\A[01]\z/;
+
+    my $count = 0;
+    $self->_each_visible($conn_id // '', $filters, $ignore, sub {
+        $emit->($_[0]);
+        $count++;
+    });
+    return $count;
+}
+
 sub _each_visible {
     my ($self, $conn_id, $filters, $ignore_limits, $emit) = @_;
     my $hints = !$ignore_limits && $self->eose_hints;
@@ -1782,6 +1807,41 @@ IDs, values are arrayrefs of L<Net::Nostr::Filter> objects.
     my $store = $relay->store;
 
 Returns the storage backend object (L<Net::Nostr::RelayStore> by default).
+
+=head2 each_visible
+
+    my @events;
+    my $count = $relay->each_visible(
+        connection_id => $connection_id,
+        filters => \@filters,
+        emit => sub { push @events, $_[0] },
+    );
+
+Iterates over stored events visible to a connection. Accepts named
+arguments as a list or hash reference. Requires a nonempty C<filters>
+array reference of L<Net::Nostr::Filter> objects and an C<emit> code
+reference. Supply a trusted local C<connection_id> from L</connections>
+to use that connection's authenticated identities. Omit it or pass
+C<undef> for anonymous access. A defined ID must be a nonempty string.
+Never accept a connection ID from a remote requester.
+
+Calls C<emit> synchronously once per distinct visible event, newest first
+and then lowest ID first. Returns the number delivered. The callback's
+return value is ignored. The example collects the selected events. Process
+them directly in the callback to avoid retaining them.
+
+Expired and unauthorized events are skipped before applying each filter's
+limit. The caller supplies the effective limits. The relay does not apply
+C<default_limit> or rewrite the filters here. With C<eose_hints> enabled
+the normal boundary tie rules apply. Set C<ignore_limits> to 1 for a
+complete authorized scan. The default is 0. Invalid options croak before
+iteration.
+
+This method uses C<query_cursor> when available and otherwise materializes
+queries. It does not register subscriptions, send wire messages or invoke
+application service policies. The caller handles those steps. A storage,
+authorization or callback exception propagates even after partial delivery.
+Do not expose backend diagnostics to remote clients.
 
 =head2 events
 
