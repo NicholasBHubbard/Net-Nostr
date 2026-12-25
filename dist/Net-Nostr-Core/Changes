@@ -1,4 +1,7 @@
-Unreleased
+Unreleased (1.003001)
+
+  - Normalize decimal kind strings in filters so leading zeros do not
+    change matches after serialization or during indexed queries.
 
   - Skip tags without a first value when matching filters. A flag tag
     no longer interrupts a query or hides a later matching tag.

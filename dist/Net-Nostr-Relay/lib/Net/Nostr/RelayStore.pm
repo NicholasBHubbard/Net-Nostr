@@ -2,6 +2,7 @@ package Net::Nostr::RelayStore;
 
 use strictures 2;
 
+use Net::Nostr::Core 1.003001 ();
 use Net::Nostr::_ConstructorArgs ();
 
 use Carp qw(croak);
@@ -318,10 +319,17 @@ sub count {
     return $total;
 }
 
+# A subclass may need to block reads even when its memory index is intact.
+sub _check_history_read {
+    croak 'RelayStore subclasses must implement history_cursor or _check_history_read'
+        unless ref($_[0]) eq __PACKAGE__;
+}
+
 sub history_cursor {
     my ($self, $filter) = @_;
     croak 'history_cursor requires one Net::Nostr::Filter'
         unless @_ == 2 && blessed($filter) && $filter->isa('Net::Nostr::Filter');
+    $self->_check_history_read;
     my $selection = Net::Nostr::Filter->new($filter->to_hash);
     my $remaining = $selection->limit;
     my $generation = $self->{_generation};
@@ -331,6 +339,7 @@ sub history_cursor {
     # otherwise silently repeat or skip events.
     return sub {
         return if defined $remaining && !$remaining;
+        $self->_check_history_read;
         croak 'store changed during history scan' if $self->{_generation} != $generation;
         my $rows = $self->{_ordered};
         while ($i < @$rows) {
@@ -355,7 +364,10 @@ sub clear {
     if ($self->{_undo}) {
         my @indexes = qw(_by_id _by_pubkey_kind _by_pubkey_kind_dtag _by_kind _by_pubkey _by_tag _ordered);
         my @saved = @{$self}{@indexes};
-        push @{$self->{_undo}}, sub { @{$_[0]}{@indexes} = @saved };
+        push @{$self->{_undo}}, sub {
+            @{$_[0]}{@indexes} = @saved;
+            $_[0]->{_generation}++;
+        };
     }
     $self->{_by_id}              = {};
     $self->{_by_pubkey_kind}     = {};
@@ -710,7 +722,15 @@ The memory store walks its ordered index without copying a result set.
 A selective filter can still examine every retained event. A successful
 insertion, deletion or C<clear> invalidates an active scan even if rolled
 back. The next read croaks to avoid skipping or repeating events. Finish
-reading before modifying the store.
+reading before modifying the store. Rolling back C<clear> also invalidates
+a cursor opened after the clear and before the rollback.
+
+Subclasses must implement C<history_cursor> themselves or explicitly opt
+into the memory index by overriding C<_check_history_read>. This hook
+receives only the store and must throw if reading is unsafe, for example
+after a failed write to persistent storage. It runs at open and before
+each read until exhaustion. Its return value is ignored. Without either
+override, calling the inherited method croaks.
 
 =head2 all_events
 

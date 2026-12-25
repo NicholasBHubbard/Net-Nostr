@@ -35,6 +35,14 @@ sub _check_cursor {
     is(scalar $next->(), undef, "$name remains exhausted");
 }
 
+sub _supports_history {
+    my ($store) = @_;
+    my $cursor = $store->can('history_cursor') or return 0;
+    return 1 if ref($store) eq 'Net::Nostr::RelayStore'
+        || $cursor != \&Net::Nostr::RelayStore::history_cursor;
+    return $store->can('_check_history_read') != \&Net::Nostr::RelayStore::_check_history_read;
+}
+
 sub run_storage_contract_tests {
     my %args = Net::Nostr::_ConstructorArgs::normalize(@_);
     my $name = delete $args{name};
@@ -59,7 +67,7 @@ sub run_storage_contract_tests {
         $store->clear;
         is($store->event_count, 0, 'clear removes all events');
         _versions($store, $key, $other);
-        if ($store->can('history_cursor')) {
+        if (_supports_history($store)) {
             my @past = map { _signed($key, 14142, $_, 'retained', ['expiration','99']) } (15, 10);
             $store->store($_) for @past;
             my $filter = Net::Nostr::Filter->new(authors => [$key->pubkey_hex], kinds => [14142]);
@@ -96,6 +104,29 @@ sub _queries {
     my $exact = Net::Nostr::Filter->new(ids => [$first->id]);
     my $zero = Net::Nostr::Filter->new(limit => 0);
     my $tag = Net::Nostr::Filter->new('#topic_id' => [$value]);
+
+    # Each predicate must exclude a row on its own. A compound filter
+    # alone can hide a missing WHERE clause behind a different predicate.
+    for my $case (
+        ['ids', {ids => [$second->id]}, [$second]],
+        ['authors', {authors => [$other->pubkey_hex]}, [$third]],
+        ['kinds', {kinds => [2]}, [$third]],
+        ['since', {since => 30}, [$first], [$expired, $first]],
+        ['until', {until => 20}, [@visible[1,2]]],
+        ['search', {search => 'case MIXED'}, [$first]],
+        ['#t', {'#t' => ['absent', 'two']}, [$first]],
+        ['both tags', {'#topic_id' => [$value], '#t' => ['one']}, [$first]],
+    ) {
+        my ($name, $args, $expected, $history) = @$case;
+        my $filter = Net::Nostr::Filter->new($args);
+        is_deeply(_ids(@{$store->query([$filter])}), _ids(@$expected), "query by $name");
+        is($store->count([$filter]), scalar @$expected, "count by $name");
+        _check_cursor($store->query_cursor($filter), $expected, "query cursor by $name")
+            if $store->can('query_cursor');
+        _check_cursor($store->history_cursor($filter), $history // $expected, "history by $name")
+            if _supports_history($store);
+    }
+
     my $compound = Net::Nostr::Filter->new(authors => [$key->pubkey_hex], kinds => [1],
         '#topic_id' => [$value], '#t' => ['absent','two'], since => 30, until => 30, search => 'case MIXED');
     for my $case (
@@ -113,7 +144,7 @@ sub _queries {
         is_deeply(_ids(@{$store->query($filters)}), _ids(@$expected), $description);
     }
     is($store->count([$top, $tag]), 3, 'count ignores limits, duplicates and expired events');
-    if ($store->can('history_cursor')) {
+    if (_supports_history($store)) {
         my $one = $store->history_cursor($tag);
         my $two = $store->history_cursor($top);
         is($one->()->id, $expired->id, 'local history includes expiry');
@@ -129,7 +160,8 @@ sub _queries {
         _check_cursor($two, [$first,$third], 'filtered query cursor');
         _check_cursor($one, [@visible[1,2]], 'interleaved query cursor');
         my $early = $store->query_cursor($all);
-        $early->();
+        my $row = $early->();
+        is($row->id, $first->id, 'first row before early close');
         undef $early;
         _check_cursor($store->query_cursor($exact), [$first], 'query after early close');
     }
@@ -165,7 +197,15 @@ sub _transactions {
     my ($store, $key) = @_;
     my $event = _signed($key, 0, 10, 'original');
     my $other = _signed($key, 0, 20, 'replacement');
-    my $zero = $store->with_transaction(sub { $store->store($event); return 0 });
+    my ($scalar_calls, $scalar) = (0, 0);
+    my $zero = $store->with_transaction(sub {
+        $scalar_calls++;
+        $scalar = defined(wantarray) && !wantarray;
+        $store->store($event);
+        return 0;
+    });
+    is($scalar_calls, 1, 'scalar callback runs once');
+    ok($scalar, 'scalar context');
     is($zero, 0, 'false is a normal return');
     is($store->event_count, 1, 'false commits');
     my $error = bless {}, 'Net::Nostr::RelayStore::Test::Failure';
@@ -182,11 +222,30 @@ sub _transactions {
     is($@, $error, 'exception identity preserved');
     is($calls, 1, 'no callback replay');
     is_deeply(_ids(@{$store->all_events}), _ids($event), 'rollback restores original');
-    my @result = $store->with_transaction(sub { return (1, 2) });
+    my $list_calls = 0;
+    my @result = $store->with_transaction(sub {
+        $list_calls++;
+        return wantarray ? (1, 2) : 2;
+    });
+    is($list_calls, 1, 'list callback runs once');
     is_deeply(\@result, [1,2], 'list context');
+    my $void_calls = 0;
     my $void;
-    $store->with_transaction(sub { $void = !defined wantarray });
+    $store->with_transaction(sub { $void_calls++; $void = !defined wantarray });
+    is($void_calls, 1, 'void callback runs once');
     ok($void, 'void context');
+
+    my $nested = 0;
+    my $ok = eval {
+        $store->with_transaction(sub {
+            $store->store($other);
+            $store->with_transaction(sub { $nested++ });
+        });
+        1;
+    };
+    ok(!$ok, 'nested transaction throws');
+    is($nested, 0, 'nested callback never runs');
+    is_deeply(_ids(@{$store->all_events}), _ids($event), 'outer transaction rolled back');
 }
 
 1;
@@ -225,9 +284,12 @@ required store methods and the initial event count before writing. Invalid
 configuration croaks. The caller is responsible for isolation, cleanup and
 disabling eviction.
 
-Checks signed event round trips, filtering, independent limits, ordering,
-counts, expiration, retained versions and deletion. Also exercises
-C<history_cursor>, C<query_cursor> and C<with_transaction> when supported.
+Checks signed event round trips, individual filter predicates, tag
+conjunctions, independent limits, ordering, counts, expiration, retained
+versions and deletion. Supported cursors are checked in scalar context.
+For L<Net::Nostr::RelayStore> subclasses, inherited history scans are
+tested only when the subclass opts in. Transaction tests check callback
+context, single execution, rejection of nesting and rollback.
 Backend tests must separately verify persistence, resource consumption,
 concurrent writers and driver failures. Results are reported through
 L<Test::More>. Call C<done_testing> in the surrounding test file.

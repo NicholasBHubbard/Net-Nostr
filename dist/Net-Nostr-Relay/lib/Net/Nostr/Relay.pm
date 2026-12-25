@@ -1005,7 +1005,11 @@ sub _each_materialized {
             }
         }
     }
-    $emit->($_) for sort { _event_order($a, $b) } values %selected;
+    for my $event (sort { _event_order($a, $b) } values %selected) {
+        # Access or expiration may have changed since selection.
+        next if $event->is_expired || !$self->_can_read($conn_id, $event);
+        $emit->($event);
+    }
     return keys(%omitted) ? 1 : 0;
 }
 
@@ -1093,7 +1097,7 @@ sub _each_visible {
     while (@heap) {
         my $event = _pop_event(\@heap);
         my $streams = delete $matching{$event->id};
-        if ($self->_can_read($conn_id, $event)) {
+        if (!$event->is_expired && $self->_can_read($conn_id, $event)) {
             my $selected = 0;
             for my $stream (@$streams) {
                 if ($self->_select_visible($stream, $event, $hints)) {
@@ -1829,6 +1833,12 @@ Calls C<emit> synchronously once per distinct visible event, newest first
 and then lowest ID first. Returns the number delivered. The callback's
 return value is ignored. The example collects the selected events. Process
 them directly in the callback to avoid retaining them.
+
+The relay checks access and expiration again at delivery. Events that
+expire or become private during an earlier callback are skipped.
+Materialized queries do not refill slots already counted toward a limit.
+Avoid modifying the store from a callback, as a backend may invalidate
+its open cursors.
 
 Expired and unauthorized events are skipped before applying each filter's
 limit. The caller supplies the effective limits. The relay does not apply

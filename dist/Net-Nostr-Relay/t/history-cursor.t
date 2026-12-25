@@ -48,4 +48,55 @@ for my $op (qw(insert delete clear rollback)) {
     eval { $next->() };
     like($@, qr/changed/i, "$op cannot silently skip or repeat a row");
 }
+
+subtest 'clear rollback invalidates scans opened inside the transaction' => sub {
+    my $next;
+    eval {
+        $store->with_transaction(sub {
+            $store->clear;
+            $next = $store->history_cursor(Net::Nostr::Filter->new);
+            die "abort\n";
+        });
+    };
+    is($@, "abort\n", 'clear rolled back');
+    is($store->event_count, 5, 'original rows restored');
+    eval { $next->() };
+    like($@, qr/changed/i, 'cannot read restored rows through a scan of the empty store');
+};
+
+{
+    package Local::FileStore;
+    use parent 'Net::Nostr::RelayStore';
+    sub get_by_id {
+        die "unavailable\n" if $_[0]->{failed};
+        return shift->SUPER::get_by_id(@_);
+    }
+
+    package Local::Guarded;
+    our @ISA = ('Local::FileStore');
+    sub _check_history_read {
+        die "unavailable\n" if $_[0]->{failed};
+    }
+}
+
+subtest 'subclasses must opt in and guard every history read' => sub {
+    my $all = Net::Nostr::Filter->new;
+    my $legacy = Local::FileStore->new;
+    $legacy->store($events[0]);
+    $legacy->{failed} = 1;
+    eval { $legacy->get_by_id($events[0]->id) };
+    is($@, "unavailable\n", 'regular reads blocked');
+    eval { $legacy->history_cursor($all) };
+    like($@, qr/subclass/i, 'inherited index cannot bypass subclass policy');
+
+    my $guarded = Local::Guarded->new;
+    $guarded->store($_) for @events;
+    my $next = $guarded->history_cursor($all);
+    is($next->(), $events[0], 'opted in while healthy');
+    $guarded->{failed} = 1;
+    eval { $next->() };
+    is($@, "unavailable\n", 'open cursor stops after failure');
+    eval { $guarded->history_cursor($all) };
+    is($@, "unavailable\n", 'new cursor refused after failure');
+};
 done_testing;

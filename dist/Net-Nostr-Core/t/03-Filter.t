@@ -23,6 +23,19 @@ my %BASE_EVENT = (
 # Construction
 ###############################################################################
 
+subtest 'decimal kind strings match before and after serialization' => sub {
+    my $kinds = ['01', '000'];
+    my $filter = Net::Nostr::Filter->new(kinds => $kinds);
+    is($filter->kinds, [1, 0], 'canonical values for indexed queries');
+    is($kinds, ['01', '000'], 'caller array untouched');
+    my $copy = Net::Nostr::Filter->new($filter->to_hash);
+    for my $kind (0, 1, 2) {
+        my $event = Net::Nostr::Event->new(%BASE_EVENT, kind => $kind);
+        is(0 + $filter->matches($event), 0 + ($kind < 2), "original kind $kind");
+        is($copy->matches($event), $filter->matches($event), "round trip kind $kind");
+    }
+};
+
 subtest 'new() with all fields' => sub {
     my $filter = Net::Nostr::Filter->new(
         ids     => ['bb' x 32],
