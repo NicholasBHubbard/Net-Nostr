@@ -37,7 +37,7 @@ use Net::Nostr::Relay;
     }
     sub delete_by_id {
         my ($self, $id) = @_;
-        return undef if $self->{miss_delete};
+        return undef if $self->{miss_delete} || ($self->{miss_id} // '') eq $id;
         return $self->SUPER::delete_by_id($id);
     }
     sub get_by_id {
@@ -271,6 +271,103 @@ subtest 'local batch replacement rolls back and injection stays raw' => sub {
     is_deeply($relay->events, [$note], 'failed reset restores prior data');
     is_deeply([grep { /^broadcast/ } @{$store->{trace}}], [], 'local writes never broadcast');
 };
+
+{
+    package Local::ExternalStore;
+    use parent 'Net::Nostr::RelayStore';
+    sub store {
+        my ($self, $event) = @_;
+        die "write failed\n" if $self->{fail};
+        $self->{persisted}{$event->id} = 1;
+        return $self->SUPER::store($event);
+    }
+    sub delete_by_id {
+        my ($self, $id) = @_;
+        delete $self->{persisted}{$id};
+        return $self->SUPER::delete_by_id($id);
+    }
+}
+
+subtest 'inheriting the memory store does not opt external state into its journal' => sub {
+    my ($relay, $store, $messages) = setup(Local::ExternalStore->new);
+    my $called = 0;
+    eval { $store->with_transaction(sub { $called++ }) };
+    like($@, qr/subclass/, 'direct use requires an explicit override');
+    is($called, 0, 'unsafe transaction never started');
+    my ($old, $new) = map { signed_event($author, kind => 0, created_at => $_) } 1, 2;
+    is($relay->inject_event($old), 1, 'local writes still work on subclasses');
+    $store->{fail} = 1;
+    check_failure($relay, $messages, $new, 'write failed');
+    is_deeply([sort map { $_->id } @{$relay->events}], [sort keys %{$store->{persisted}}],
+        'legacy partial failure leaves memory consistent with persisted state');
+    delete $store->{fail};
+    $relay->_handle_event('c', $new);
+    ok($messages->[-1][2], 'legacy store remains writable');
+};
+
+sub group_with_post {
+    my ($store) = @_;
+    my ($relay, $db, $messages) = setup($store, groups => Net::Nostr::RelayGroups->new(key => $master));
+    my $create = signed_event($author, kind => 9007, tags => [['h','test']]);
+    my $post = signed_event($author, kind => 1, tags => [['h','test']], created_at => time - 120);
+    $relay->_handle_event('c', $_) for $create, $post;
+    ok($messages->[0][2] && $messages->[1][2], 'group and post accepted');
+    @$messages = ();
+    @{$db->{trace}} = ();
+    return ($relay, $db, $messages, $post);
+}
+
+for my $kind (9005, 9008) {
+    subtest "kind $kind cannot commit while a planned deletion target remains" => sub {
+        my ($relay, $store, $messages, $post) = group_with_post();
+        my @tags = (['h','test']);
+        push @tags, ['e',$post->id] if $kind == 9005;
+        my $delete = signed_event($author, kind => $kind, tags => \@tags);
+        my $before = $relay->events;
+        $store->{miss_id} = $post->id;
+        check_failure($relay, $messages, $delete, 'delete');
+        is_deeply($relay->events, $before, 'request and any earlier deletions rolled back');
+        delete $store->{miss_id};
+        $relay->_handle_event('c', $delete);
+        ok($messages->[-1][2] && !$store->get_by_id($post->id), 'retry removes target');
+    };
+}
+
+subtest 'inserting the moderation request can evict the target' => sub {
+    my ($relay, $store, $messages, $post) = group_with_post(Local::Store->new(max_events => 8));
+    is($store->event_count, 8, 'at capacity');
+    my $delete = signed_event($author, kind => 9005, tags => [['h','test'],['e',$post->id]]);
+    $relay->_handle_event('c', $delete);
+    ok($messages->[0][2] && $store->get_by_id($delete->id), 'already absent target permits commit');
+    ok(!$store->get_by_id($post->id), 'oldest event evicted');
+};
+
+for my $method (qw(events inject_event)) {
+    for my $lost (0, 1) {
+        subtest "$method closes old group snapshots, lost acknowledgement = $lost" => sub {
+            my ($relay, $store, $messages, $post) = group_with_post();
+            my $ne = Net::Nostr::Negentropy->new;
+            $ne->seal;
+            my $open = Net::Nostr::Message->new(type => 'NEG-OPEN', subscription_id => 's',
+                filter => Net::Nostr::Filter->new(ids => [$post->id]), neg_msg => $ne->initiate);
+            $relay->_handle_neg_open('c', $open);
+            is($messages->[-1][0], 'NEG-MSG', 'opened snapshot while public');
+            ok($relay->_neg_sessions->{c}{s}, 'session available for continuation');
+            my $private = signed_event($master, kind => 39000, created_at => time + 10,
+                tags => [['d','test'],['private']]);
+            $store->{lost_ack} = $lost;
+            my $value = $method eq 'events' ? [@{$relay->events}, $private] : $private;
+            my $ok = eval { $relay->$method($value); 1 };
+            if ($lost) { like($@, qr/lost acknowledgement/, 'caller sees uncertain outcome') }
+            else { ok($ok, 'local write succeeded') }
+            ok(!$relay->_can_read('c', $post), 'post now private');
+            $relay->_handle_neg_msg('c', Net::Nostr::Message->new(
+                type => 'NEG-MSG', subscription_id => 's', neg_msg => $ne->initiate));
+            is($messages->[-1][0], 'NEG-ERR', 'old snapshot cannot disclose IDs');
+            like($messages->[-1][2], qr/^closed:/, 'session closed');
+        };
+    }
+}
 
 subtest 'a failed publication leaves the websocket usable' => sub {
     my $port = free_port();

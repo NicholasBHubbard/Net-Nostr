@@ -99,6 +99,37 @@ sub _membership_event {
     return $generated;
 }
 
+sub _check_previous {
+    my ($event, $store) = @_;
+    my %needed;
+    for my $tag (@{$event->tags}) {
+        next unless $tag->[0] eq 'previous';
+        for my $prefix (@$tag[1 .. $#$tag]) {
+            _reject 'invalid: previous reference must be eight lowercase hex characters'
+                unless $prefix =~ /\A[0-9a-f]{8}\z/;
+            $needed{$prefix} = 1;
+        }
+    }
+    return unless %needed;
+
+    my $filter = Net::Nostr::Filter->new;
+    my $next;
+    if ($store->can('query_cursor')) {
+        $next = $store->query_cursor($filter);
+    } else {
+        my $rows = $store->query([$filter]);
+        my $i = 0;
+        $next = sub { $rows->[$i++] };
+    }
+    while (%needed) {
+        my $previous = $next->();
+        _reject 'invalid: previous reference is absent from this relay timeline'
+            unless defined $previous;
+        next if $previous->pubkey eq $event->pubkey;
+        delete $needed{substr($previous->id, 0, 8)};
+    }
+}
+
 sub prepare {
     my ($self,$event,$store) = @_;
     croak 'event must be a Net::Nostr::Event'
@@ -113,16 +144,7 @@ sub prepare {
     return {events=>[],delete_ids=>[]} unless defined $id;
     _reject 'invalid: late group publication' if $event->created_at < time - 3600;
     _reject 'invalid: future group publication' if $event->created_at > time + 600;
-    for my $tag (@{$event->tags}) {
-        next unless $tag->[0] eq 'previous';
-        for my $prefix (@$tag[1 .. $#$tag]) {
-            _reject 'invalid: previous reference must be eight lowercase hex characters'
-                unless $prefix =~ /\A[0-9a-f]{8}\z/;
-            my $history = $store->query([Net::Nostr::Filter->new]);
-            _reject 'invalid: previous reference is absent from this relay timeline'
-                unless grep { substr($_->id,0,8) eq $prefix && $_->pubkey ne $event->pubkey } @$history;
-        }
-    }
+    _check_previous($event, $store);
     my (%states,%touch,%rosters,%pins,@extra,@delete);
     my $load = sub {
         my ($group_id) = @_;
@@ -389,10 +411,19 @@ and state transitions. Returns a plan with C<events> (signed metadata and
 membership events) and C<delete_ids>. It does not mutate storage. The input
 must already be a structurally valid L<Net::Nostr::Event>.
 
+All C<previous> tags are checked together. Each prefix must be eight
+lowercase hexadecimal characters and match an event from a different
+author. The policy reads the timeline once, using C<query_cursor> when
+available and stopping when all references are resolved. Otherwise it
+uses one unlimited C<query>. A cursor error propagates as a storage
+failure.
+
 Policy violations throw exceptions that stringify with a Nostr error
 prefix. The relay distinguishes these from backend exceptions, whose
 diagnostics stay local. On transaction-aware stores the relay prepares
-and applies the plan in the same transaction as the publication.
+and applies the plan in the same transaction as the publication. If a
+planned deletion misses, the relay verifies that the target is already
+absent, for example due to eviction. A remaining target aborts the write.
 
 =head2 can_read
 

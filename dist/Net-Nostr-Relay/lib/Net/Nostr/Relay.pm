@@ -186,7 +186,8 @@ sub _websocket_path {
 sub _with_transaction {
     my ($self, $code) = @_;
     my $store = $self->store;
-    return $store->with_transaction($code) if $store->can('with_transaction');
+    my $method = Net::Nostr::RelayStore::_transaction_method($store);
+    return $store->$method($code) if $method;
     return $code->();  # Legacy stores provide their own per-method guarantees.
 }
 
@@ -195,6 +196,8 @@ sub events {
     if (@args) {
         # Setter: clear store and re-populate (backward compat)
         my $events = $args[0] // [];
+        # Even a partial reset or an unconfirmed commit may change access.
+        $self->_neg_sessions({}) if $self->groups;
         return $self->_with_transaction(sub {
             $self->store->clear;
             $self->store->store($_) for @$events;
@@ -206,6 +209,8 @@ sub events {
 
 sub inject_event {
     my ($self, $event) = @_;
+    # Any insertion can evict group metadata or membership records.
+    $self->_neg_sessions({}) if $self->groups;
     return $self->_with_transaction(sub { $self->store->store($event) });
 }
 
@@ -412,11 +417,15 @@ sub broadcast {
     for my $entry (values %candidates) {
         my ($conn_id, $sub_id) = @$entry;
         my $conn = $self->_connections->{$conn_id} or next;
-        next unless $self->_can_read($conn_id, $event);
         my $filters = $subs->{$conn_id}{$sub_id} or next;
-        if (Net::Nostr::Filter->matches_any($event, @$filters)) {
-            $conn->send(Net::Nostr::Message->new(type => 'EVENT', subscription_id => $sub_id, event => $event)->serialize);
-        }
+        eval {
+            if ($self->_can_read($conn_id, $event) && Net::Nostr::Filter->matches_any($event, @$filters)) {
+                $conn->send(Net::Nostr::Message->new(
+                    type => 'EVENT', subscription_id => $sub_id, event => $event,
+                )->serialize);
+            }
+            1;
+        } or warn "EVENT delivery failed: $@";
     }
 }
 
@@ -784,7 +793,8 @@ sub _handle_event {
         my $policy = blessed($write_error) && $write_error->isa('Net::Nostr::RelayGroups::_Rejection');
         # A legacy store may have written part of a group change before
         # throwing, so even a failed callback can invalidate permissions.
-        $self->_neg_sessions({}) if !$policy && $self->groups && !$self->store->can('with_transaction');
+        $self->_neg_sessions({}) if !$policy && $self->groups
+            && !Net::Nostr::RelayStore::_transaction_method($self->store);
         $conn->send(Net::Nostr::Message->new(
             type => 'OK', event_id => $event->id, accepted => 0,
             message => $policy ? "$write_error" : 'error: event storage failed',
@@ -839,7 +849,11 @@ sub _apply_event {
     # preceding deletes or publish the event as a successful insertion.
     $store->store($event) or die "event insert conflict";
     if ($plan) {
-        $store->delete_by_id($_) for @{$plan->{delete_ids}};
+        for my $id (@{$plan->{delete_ids}}) {
+            # Inserting the moderation request can already have evicted it.
+            next if $store->delete_by_id($id);
+            die "group delete conflict" if $store->get_by_id($id);
+        }
         for my $generated (@{$plan->{events}}) {
             if ($generated->is_addressable) {
                 my $previous = $store->find_addressable(
@@ -1510,7 +1524,8 @@ C<on_event> run before the transaction. Duplicate and replacement checks,
 NIP-09 deletions, NIP-29 permission checks and generated group events share
 the transaction with the submitted event. The relay waits for commit
 before sending a successful C<OK> or broadcasting any of these events.
-Stores without this method retain their per-operation guarantees.
+Subclasses of the in-memory store must override C<with_transaction> to
+opt in. Other stores retain their per-operation guarantees.
 
 A storage exception produces a negative C<OK> with C<error: event storage
 failed> and a local warning with the diagnostic. The relay does not retry
@@ -1541,7 +1556,9 @@ cursor.
 
 The relay can interleave multiple cursors on the same store. With C<groups>
 enabled, it can also call C<find_addressable> to check access while cursors
-are open. Release resources when the callback is destroyed, even if the
+are open. NIP-29 timeline checks can open a cursor inside a publication
+transaction and stop as soon as all C<previous> references are found.
+Release resources when the callback is destroyed, even if the
 relay stops early. The merge keeps at most one pending event per filter.
 It may read past a limit to skip inaccessible events or determine completeness.
 Backend buffers, socket queues and the Negentropy reconciliation set can
@@ -1737,9 +1754,10 @@ clients time to reconnect to another relay.
 
     $relay->broadcast($event);
 
-Sends the event to all connected clients whose subscriptions match.
-Normally called internally when a new event is accepted. Does not store
-the event -- use L</inject_event> for storing without broadcasting, or
+Sends the supplied event to authorized matching subscriptions without
+validating or storing it. An authorization or send exception skips that
+delivery, warns locally and leaves other subscriptions eligible for
+delivery. Use L</inject_event> for storing without broadcasting, or
 publish via the normal EVENT protocol flow for both.
 
 =head2 connections
@@ -1778,7 +1796,9 @@ The setter clears the store and inserts the supplied events as a single
 transaction when supported. It returns the supplied array reference and
 propagates storage exceptions. Like L</inject_event>, this bypasses
 validation, replacement rules, ephemeral filtering and broadcasts.
-Duplicate IDs are skipped and C<max_events> eviction applies.
+Duplicate IDs are skipped and C<max_events> eviction applies. With group
+policy enabled, the setter closes all Negentropy sessions before attempting
+the reset, including when the outcome of the write is uncertain.
 
     $relay->events([]);                   # clear all events
     $relay->events([$event1, $event2]);   # replace with given events
@@ -1790,7 +1810,9 @@ Duplicate IDs are skipped and C<max_events> eviction applies.
 Stores an event directly into the store without validation or broadcasting.
 Returns 1 on success, 0 if the event is a duplicate. Uses a transaction
 when supported and propagates storage exceptions. This is for seeding
-trusted data and bypasses the relay's publication rules.
+trusted data and bypasses the relay's publication rules. An insert may
+evict group access records. With group policy enabled, every attempt
+closes all Negentropy sessions, even on a duplicate or storage failure.
 
     my $relay = Net::Nostr::Relay->new(verify_signatures => 0);
     $relay->inject_event($event);  # 1

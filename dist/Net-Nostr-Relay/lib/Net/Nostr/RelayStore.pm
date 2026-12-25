@@ -37,9 +37,20 @@ sub max_events { $_[0]->{max_events} }
 
 sub event_count { scalar @{$_[0]->{_ordered}} }
 
+# Subclasses can have additional indexes or durable side effects that the
+# base journal cannot undo. Only an explicit override opts them in.
+sub _transaction_method {
+    my ($store) = @_;
+    my $method = $store->can('with_transaction') or return;
+    return if ref($store) ne __PACKAGE__ && $method == \&with_transaction;
+    return $method;
+}
+
 sub with_transaction {
     my ($self, $code) = @_;
     croak "transaction callback must be a code reference" unless ref($code) eq 'CODE';
+    croak "RelayStore subclasses must implement with_transaction explicitly"
+        unless _transaction_method($self);
     croak "nested transactions are not supported" if $self->{_undo};
 
     # Journal only changes, not a copy of the entire relay on every EVENT.
@@ -535,9 +546,11 @@ and C<clear>, restores its indexes and rethrows the original exception.
 This does not validate events or undo changes to event objects themselves.
 Use trusted events and do not yield to the event loop inside a transaction.
 
-Rollback covers only the in-memory store's own data. Subclasses that
-maintain additional state or write to external storage must provide their
-own transaction support to include those changes.
+The journal covers only this class's indexes. A subclass must override
+C<with_transaction> to opt in. Calling the inherited method directly on a
+subclass croaks before invoking the callback. An override can delegate to
+C<SUPER::with_transaction> for the in-memory indexes and must also cover
+any additional state or persistent writes.
 
 =head2 store
 
@@ -672,8 +685,10 @@ C<delete_by_id>, C<delete_matching>, C<query>, C<count>, C<all_events>,
 C<event_count>, and C<clear>. No base class or role is required -- the
 interface is duck-typed.
 
-C<with_transaction> is optional. Without it, the relay calls the individual
-methods directly and a failed publication can leave partial changes.
+C<with_transaction> is optional. The relay uses it on this class, on
+subclasses with an override, and on independent backends that implement
+it. Otherwise the relay calls the individual methods directly and a failed
+publication can leave partial changes.
 
 A backend implementing L</with_transaction> must use the same transaction
 for all reads and writes on the store during the callback. Serialize
