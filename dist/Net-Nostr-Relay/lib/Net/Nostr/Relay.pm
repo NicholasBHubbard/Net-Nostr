@@ -921,66 +921,154 @@ sub _auth_may_help {
     return 0;
 }
 
-# Optional query_cursor returns a next-event callback (undef at EOF).
-# As for query, require unique results in created_at DESC, id ASC order.
-sub _candidate_cursor {
-    my ($self, $filter) = @_;
+sub _unlimited_filter {
+    my ($filter) = @_;
     my $hash = $filter->to_hash;
     delete $hash->{limit};
-    my $all = Net::Nostr::Filter->new(%$hash);
-    my $store = $self->store;
-    return $store->query_cursor($all) if $store->can('query_cursor');
-    my $rows = $store->query([$all]);
-    my $i = 0;
-    return sub { $rows->[$i++] };
+    return Net::Nostr::Filter->new(%$hash);
 }
 
-# Merge one head per filter. Charge every matching filter independently,
-# but emit only once. An omitted event implies 'more' only if no filter
-# selected it, even when one filter reached its limit much earlier.
-sub _each_visible {
-    my ($self, $conn_id, $filters, $ignore_limits, $emit) = @_;
-    my $hints = !$ignore_limits && $self->eose_hints;
-    my @streams;
+# Charge limits only after authorization. With NIP-67, include ties at a
+# positive boundary while they fit the relay's hard cap.
+sub _select_visible {
+    my ($self, $stream, $event, $hints) = @_;
+    my $limit = $stream->{limit};
+    return 1 unless defined $limit;
+    if ($stream->{n} >= $limit) {
+        return 0 unless $hints && $stream->{n}
+            && $stream->{boundary} == $event->created_at
+            && (!defined($self->max_limit) || $stream->{n} < $self->max_limit);
+    }
+    $stream->{n}++;
+    $stream->{boundary} = $event->created_at if $hints;
+    return 1;
+}
+
+# Legacy stores return arrays. Release each before issuing the next query.
+# Keep omitted IDs only when needed to distinguish "more" from "finish".
+sub _each_materialized {
+    my ($self, $conn_id, $filters, $ignore_limits, $emit, $hints) = @_;
+    my (%selected, %omitted);
     for my $filter (@$filters) {
         my $limit = $ignore_limits ? undef : $filter->limit;
         next if !$hints && defined($limit) && !$limit;
-        my $next = $self->_candidate_cursor($filter);
-        push @streams, { next => $next, head => $next->(), limit => $limit, n => 0 };
+        my $stream = { limit => $limit, n => 0 };
+        my $rows = $self->store->query([_unlimited_filter($filter)]);
+        for my $event (@$rows) {
+            next unless $self->_can_read($conn_id, $event);
+            my $id = $event->id;
+            if ($self->_select_visible($stream, $event, $hints)) {
+                $selected{$id} = $event;
+                delete $omitted{$id} if $hints;
+                last if !$hints && defined($limit) && $stream->{n} >= $limit;
+            }
+            elsif (!exists $selected{$id}) {
+                $omitted{$id} = 1;
+            }
+        }
+    }
+    $emit->($_) for sort { _event_order($a, $b) } values %selected;
+    return keys(%omitted) ? 1 : 0;
+}
+
+sub _event_order {
+    return $_[1]->created_at <=> $_[0]->created_at || $_[0]->id cmp $_[1]->id;
+}
+
+# Binary heap of distinct current events. Filters sharing the same head
+# advance together, so no set of previously emitted IDs is needed.
+sub _advance_cursor {
+    my ($heap, $matching, $stream) = @_;
+    my $event = $stream->{next}->();
+    return unless defined $event;
+    my $streams = $matching->{$event->id} //= [];
+    push @$streams, $stream;
+    return if @$streams > 1;
+
+    my $i = @$heap;
+    while ($i) {
+        my $parent = int(($i - 1) / 2);
+        last if _event_order($heap->[$parent], $event) <= 0;
+        $heap->[$i] = $heap->[$parent];
+        $i = $parent;
+    }
+    $heap->[$i] = $event;
+}
+
+sub _pop_event {
+    my ($heap) = @_;
+    my $event = $heap->[0];
+    my $last = pop @$heap;
+    return $event unless @$heap;
+    my $i = 0;
+    while (2 * $i + 1 < @$heap) {
+        my $child = 2 * $i + 1;
+        $child++ if $child + 1 < @$heap && _event_order($heap->[$child + 1], $heap->[$child]) < 0;
+        last if _event_order($last, $heap->[$child]) <= 0;
+        $heap->[$i] = $heap->[$child];
+        $i = $child;
+    }
+    $heap->[$i] = $last;
+    return $event;
+}
+
+sub _each_visible {
+    my ($self, $conn_id, $filters, $ignore_limits, $emit) = @_;
+    my $hints = !$ignore_limits && $self->eose_hints;
+    my $store = $self->store;
+    return $self->_each_materialized($conn_id, $filters, $ignore_limits, $emit, $hints)
+        unless $store->can('query_cursor');
+
+    my (@heap, %matching);
+    for my $filter (@$filters) {
+        my $limit = $ignore_limits ? undef : $filter->limit;
+        next if !$hints && defined($limit) && !$limit;
+        my $next = $store->query_cursor(_unlimited_filter($filter));
+        _advance_cursor(\@heap, \%matching, { next => $next, limit => $limit, n => 0 });
     }
     my $more = 0;
-    while (@streams = grep { defined $_->{head} } @streams) {
-        my $event = $streams[0]{head};
-        for my $stream (@streams) {
-            my $head = $stream->{head};
-            $event = $head if $head->created_at > $event->created_at
-                || ($head->created_at == $event->created_at && $head->id lt $event->id);
-        }
-        my @matching = grep { $_->{head}->id eq $event->id } @streams;
+    while (@heap) {
+        my $event = _pop_event(\@heap);
+        my $streams = delete $matching{$event->id};
         if ($self->_can_read($conn_id, $event)) {
             my $selected = 0;
-            for my $s (@matching) {
-                if (!defined($s->{limit}) || $s->{n} < $s->{limit}
-                    || ($hints && defined($s->{boundary}) && $s->{boundary} == $event->created_at
-                        && (!defined($self->max_limit) || $s->{n} < $self->max_limit))) {
+            for my $stream (@$streams) {
+                if ($self->_select_visible($stream, $event, $hints)) {
                     $selected = 1;
-                    $s->{n}++;
-                    $s->{boundary} = $event->created_at;
                 }
                 else {
-                    $s->{done} = 1;
+                    $stream->{done} = 1;
                 }
             }
             if ($selected) { $emit->($event) }
             else { $more = 1 }
         }
-        for my $s (@matching) {
-            my $full = defined($s->{limit}) && $s->{n} >= $s->{limit};
-            my $done = (!$hints && $full) || ($more && $s->{done});
-            $s->{head} = $done ? undef : $s->{next}->();
+        # A full stream may still reveal an omission until we know "more".
+        for my $stream (@$streams) {
+            next if $more && $stream->{done};
+            next if !$hints && defined($stream->{limit}) && $stream->{n} >= $stream->{limit};
+            _advance_cursor(\@heap, \%matching, $stream);
         }
     }
     return $more;
+}
+
+# A failed read can follow already-sent EVENTs. End only the affected
+# operation and keep backend diagnostics out of the protocol response.
+sub _serve_visible {
+    my ($self, $type, $conn_id, $sub_id, $filters, $emit) = @_;
+    my $more = eval { $self->_each_visible($conn_id, $filters, $type ne 'REQ', $emit) };
+    return $more if defined $more;
+
+    my $error = "$@";
+    $self->_handle_close($conn_id, $sub_id) if $type eq 'REQ';
+    $self->_connections->{$conn_id}->send(Net::Nostr::Message->new(
+        type => $type eq 'NEG-OPEN' ? 'NEG-ERR' : 'CLOSED',
+        subscription_id => $sub_id, message => 'error: stored event query failed',
+    )->serialize);
+    chomp $error;
+    warn "$type stored event query failed: $error\n";
+    return undef;
 }
 
 sub _handle_req {
@@ -1028,10 +1116,11 @@ sub _handle_req {
     $self->_subscriptions->{$conn_id}{$sub_id} = \@filters;
     $self->_add_to_sub_index($conn_id, $sub_id, \@filters);
 
-    my $more = $self->_each_visible($conn_id, \@filters, 0, sub {
+    my $more = $self->_serve_visible('REQ', $conn_id, $sub_id, \@filters, sub {
         my ($event) = @_;
         $conn->send(Net::Nostr::Message->new(type => 'EVENT', subscription_id => $sub_id, event => $event)->serialize);
     });
+    return unless defined $more;
 
     my @hints;
     if ($self->eose_hints) {
@@ -1055,7 +1144,7 @@ sub _handle_count {
     }
 
     my $count = 0;
-    $self->_each_visible($conn_id, \@filters, 1, sub { $count++ });
+    return unless defined $self->_serve_visible('COUNT', $conn_id, $sub_id, \@filters, sub { $count++ });
 
     $conn->send(Net::Nostr::Message->new(
         type => 'COUNT', subscription_id => $sub_id, count => $count,
@@ -1080,14 +1169,8 @@ sub _handle_neg_open {
     # the existing subscription is first closed.
     delete $self->_neg_sessions->{$conn_id}{$sub_id};
 
-    # Build server-side Negentropy from ALL matching events.
-    # Negentropy requires the complete set, so strip any limit from the filter.
-    my $filter_hash = $msg->filter->to_hash;
-    delete $filter_hash->{limit};
-    my $unlimited_filter = Net::Nostr::Filter->new(%$filter_hash);
-
     my $ne = Net::Nostr::Negentropy->new;
-    $self->_each_visible($conn_id, [$unlimited_filter], 1, sub {
+    return unless defined $self->_serve_visible('NEG-OPEN', $conn_id, $sub_id, [$msg->filter], sub {
         my ($ev) = @_;
         $ne->add_item($ev->created_at, $ev->id);
     });
@@ -1397,20 +1480,39 @@ interface as L<Net::Nostr::RelayStore> (duck-typed). When provided,
 C<max_events> is ignored (configure it on the store directly). Default: a new
 L<Net::Nostr::RelayStore> instance.
 
-Stores may implement C<query_cursor($filter)> for bounded candidate reads.
-The relay supplies one filter without a limit. Return a code reference that
-returns the next matching event or undef at exhaustion. Yield each ID once,
-ordered by descending created_at then ascending ID. Multiple cursors may be
-active together and abandoned early; release resources on destruction.
-The relay applies authorization and limits. Without this method it uses
-C<query> and materializes the matches. Socket buffering and Negentropy's
-reconciliation set are separate from candidate storage.
+The relay checks read access before applying each initial C<REQ> limit.
+Overlapping filters count the same event toward each applicable limit but
+deliver it only once. C<COUNT> and C<NEG-OPEN> ignore limits and use the
+complete authorized set. Unlimited queries must return all matching,
+unexpired events in descending C<created_at> order, breaking ties by
+ascending C<id>. A store must never silently cap an unlimited query.
 
-Queries without a limit must return the complete matching stored set, ordered
-by descending timestamp and ascending ID. The relay applies owner visibility
-before per-filter limits and deduplication, including COUNT and negentropy.
-This may read more records than the requested limit; custom backends must
-not silently cap unlimited queries.
+By default the relay calls C<query> for one unlimited filter at a time.
+It releases each result array before querying the next filter, retaining
+the selected events and, when needed for C<EOSE> hints, omitted IDs.
+
+A store can implement C<query_cursor($filter)> to stream candidates instead.
+The argument is a single L<Net::Nostr::Filter> with its limit removed.
+Return a code reference that takes no arguments. The relay calls it
+synchronously in scalar context. Each call must return the next matching
+L<Net::Nostr::Event> or C<undef> at exhaustion (a bare C<return> works).
+Yield the same events in the same order as C<query>, each ID once per
+cursor.
+
+The relay can interleave multiple cursors on the same store. With C<groups>
+enabled, it can also call C<find_addressable> to check access while cursors
+are open. Release resources when the callback is destroyed, even if the
+relay stops early. The merge keeps at most one pending event per filter.
+It may read past a limit to skip inaccessible events or determine completeness.
+Backend buffers, socket queues and the Negentropy reconciliation set can
+consume additional memory.
+
+Raise an exception on a store read failure, including errors opening or
+advancing a cursor. The relay warns locally and sends a generic C<CLOSED>
+for C<REQ> or C<COUNT>, or C<NEG-ERR> for C<NEG-OPEN>. A failed C<REQ>
+may have delivered some events already. The relay removes that subscription
+and sends no C<EOSE>. A failed C<COUNT> or C<NEG-OPEN> leaves a C<REQ>
+with the same ID active.
 
     use Net::Nostr::RelayStore;
 
