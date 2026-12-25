@@ -22,7 +22,7 @@ WriteMakefile(
     ABSTRACT         => 'WebSocket client for Nostr relays',
     VERSION_FROM     => 'lib/Net/Nostr/Client.pm',
     LICENSE          => 'gpl_3',
-    MIN_PERL_VERSION => '5.016',
+    MIN_PERL_VERSION => '5.036',
     PREREQ_PM        => \%runtime_requires,
     TEST_REQUIRES    => \%test_requires,
     test => {
@@ -33,7 +33,7 @@ WriteMakefile(
         prereqs => {
             runtime => {
                 requires => {
-                    perl => '5.016',
+                    perl => '5.036',
                     %runtime_requires,
                 },
             },

@@ -26,7 +26,7 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            perl: '5.16'
+            perl: '5.36'
           - os: ubuntu-latest
             perl: latest
           - os: macos-latest
