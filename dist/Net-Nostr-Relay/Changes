@@ -1,3 +1,14 @@
+Unreleased
+
+  - Stream ordered candidates from optional store cursors for REQ, COUNT
+    and Negentropy. Apply authorization before REQ limits and merge
+    overlapping filters in timestamp and ID order. Existing stores
+    continue to materialize one query at a time.
+
+  - Report stored event read failures with CLOSED or NEG-ERR. Remove
+    failed REQ subscriptions even after partial delivery and keep store
+    diagnostics out of client responses.
+
 1.003000   2026-12-25
 
   - Raise the minimum supported Perl version from 5.16 to 5.36.
