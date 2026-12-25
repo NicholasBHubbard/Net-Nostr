@@ -183,21 +183,30 @@ sub _websocket_path {
     return '/';
 }
 
+sub _with_transaction {
+    my ($self, $code) = @_;
+    my $store = $self->store;
+    return $store->with_transaction($code) if $store->can('with_transaction');
+    return $code->();  # Legacy stores provide their own per-method guarantees.
+}
+
 sub events {
     my ($self, @args) = @_;
     if (@args) {
         # Setter: clear store and re-populate (backward compat)
-        $self->store->clear;
         my $events = $args[0] // [];
-        $self->store->store($_) for @$events;
-        return $events;
+        return $self->_with_transaction(sub {
+            $self->store->clear;
+            $self->store->store($_) for @$events;
+            return $events;
+        });
     }
     return $self->store->all_events;
 }
 
 sub inject_event {
     my ($self, $event) = @_;
-    $self->store->store($event);
+    return $self->_with_transaction(sub { $self->store->store($event) });
 }
 
 sub start {
@@ -755,79 +764,94 @@ sub _handle_event {
         return;
     }
 
-    # duplicate detection
-    if ($self->store->get_by_id($event->id)) {
-        $conn->send(Net::Nostr::Message->new(type => 'OK', event_id => $event->id, accepted => 1, message => 'duplicate: already have this event')->serialize);
-        return;
-    }
+    # No messages or subscription changes until the backend confirms commit.
+    my $result;
+    my $apply = sub {
+        $result = $self->_apply_event($event);
+        return 1;
+    };
+    my $committed = eval {
+        $event->is_ephemeral ? $apply->() : $self->_with_transaction($apply);
+    };
+    my $write_error = $@;
 
-    my $group_plan;
-    if ($self->groups) {
-        $group_plan = eval { $self->groups->prepare($event,$self->store) };
-        if ($@) {
-            my $reason = $@;
-            $reason =~ s/ at .*//s;
-            $reason = "invalid: $reason" unless $reason =~ /\A[\w-]+:/;
-            $conn->send(Net::Nostr::Message->new(type=>'OK',event_id=>$event->id,
-                accepted=>0,message=>$reason)->serialize);
-            return;
+    # A commit error after the callback returned can mean that the new
+    # permissions are already durable. Never reuse an older access snapshot.
+    my $plan = $result && $result->{group_plan};
+    $self->_neg_sessions({}) if $plan && (@{$plan->{events}} || @{$plan->{delete_ids}});
+
+    if (!$result || !$committed) {
+        my $policy = blessed($write_error) && $write_error->isa('Net::Nostr::RelayGroups::_Rejection');
+        # A legacy store may have written part of a group change before
+        # throwing, so even a failed callback can invalidate permissions.
+        $self->_neg_sessions({}) if !$policy && $self->groups && !$self->store->can('with_transaction');
+        $conn->send(Net::Nostr::Message->new(
+            type => 'OK', event_id => $event->id, accepted => 0,
+            message => $policy ? "$write_error" : 'error: event storage failed',
+        )->serialize);
+        unless ($policy) {
+            my $detail = defined($write_error) && length("$write_error") ? "$write_error" : 'missing transaction result';
+            chomp $detail;
+            warn "EVENT storage failed: $detail\n";
         }
-    }
-
-    # ephemeral events: broadcast but don't store
-    if ($event->is_ephemeral) {
-        $conn->send(Net::Nostr::Message->new(type => 'OK', event_id => $event->id, accepted => 1, message => '')->serialize);
-        $self->broadcast($event);
         return;
     }
 
-    # replaceable events: keep only latest per pubkey+kind
+    if ($plan) {
+        $self->_deliver_event($_) for @{$plan->{events}};
+    }
+    $conn->send(Net::Nostr::Message->new(
+        type => 'OK', event_id => $event->id, accepted => 1,
+        message => $result->{duplicate} // '',
+    )->serialize);
+    $self->_deliver_event($event) unless $result->{duplicate};
+}
+
+# An access lookup or subscriber send can fail after a successful commit.
+# This cannot change the publication result.
+sub _deliver_event {
+    my ($self, $event) = @_;
+    eval { $self->broadcast($event); 1 } or warn "EVENT delivery failed: $@";
+}
+
+sub _apply_event {
+    my ($self, $event) = @_;
+    my $store = $self->store;
+    return {duplicate => 'duplicate: already have this event'} if $store->get_by_id($event->id);
+
+    my $plan = $self->groups ? $self->groups->prepare($event, $store) : undef;
+    return {} if $event->is_ephemeral;
+
+    my $existing;
     if ($event->is_replaceable) {
-        my $existing = $self->store->find_replaceable($event->pubkey, $event->kind);
-        if ($existing) {
-            if (_is_newer($event, $existing)) {
-                $self->store->delete_by_id($existing->id);
-            } else {
-                $conn->send(Net::Nostr::Message->new(type => 'OK', event_id => $event->id, accepted => 1, message => 'duplicate: have a newer version')->serialize);
-                return;
-            }
-        }
+        $existing = $store->find_replaceable($event->pubkey, $event->kind);
+    }
+    elsif ($event->is_addressable) {
+        $existing = $store->find_addressable($event->pubkey, $event->kind, $event->d_tag);
+    }
+    if ($existing) {
+        return {duplicate => 'duplicate: have a newer version'} unless _is_newer($event, $existing);
+        $store->delete_by_id($existing->id) or die "replacement delete conflict";
     }
 
-    # addressable events: keep only latest per pubkey+kind+d_tag
-    if ($event->is_addressable) {
-        my $existing = $self->store->find_addressable($event->pubkey, $event->kind, $event->d_tag);
-        if ($existing) {
-            if (_is_newer($event, $existing)) {
-                $self->store->delete_by_id($existing->id);
-            } else {
-                $conn->send(Net::Nostr::Message->new(type => 'OK', event_id => $event->id, accepted => 1, message => 'duplicate: have a newer version')->serialize);
-                return;
-            }
-        }
-    }
-
-    # deletion requests: remove matching events, but not other kind 5 events
-    if ($event->kind == 5) {
-        $self->_handle_deletion($event);
-    }
-
-    $self->store->store($event);
-    if ($group_plan) {
-        # Reconciliation snapshots must not outlive changes to group access.
-        $self->_neg_sessions({}) if @{$group_plan->{events}} || @{$group_plan->{delete_ids}};
-        $self->store->delete_by_id($_) for @{$group_plan->{delete_ids}};
-        for my $generated (@{$group_plan->{events}}) {
+    $self->_handle_deletion($event) if $event->kind == 5;
+    # A duplicate after the initial lookup is a conflict. Do not commit
+    # preceding deletes or publish the event as a successful insertion.
+    $store->store($event) or die "event insert conflict";
+    if ($plan) {
+        $store->delete_by_id($_) for @{$plan->{delete_ids}};
+        for my $generated (@{$plan->{events}}) {
             if ($generated->is_addressable) {
-                my $previous = $self->store->find_addressable($generated->pubkey,$generated->kind,$generated->d_tag);
-                $self->store->delete_by_id($previous->id) if $previous;
+                my $previous = $store->find_addressable(
+                    $generated->pubkey, $generated->kind, $generated->d_tag);
+                if ($previous) {
+                    $store->delete_by_id($previous->id) or die "generated event delete conflict";
+                }
             }
-            $self->store->store($generated);
+            $store->store($generated) or die "generated event insert conflict";
         }
-        $self->broadcast($_) for @{$group_plan->{events}};
     }
-    $conn->send(Net::Nostr::Message->new(type => 'OK', event_id => $event->id, accepted => 1, message => '')->serialize);
-    $self->broadcast($event);
+    return {group_plan => $plan};
 }
 
 sub _handle_deletion {
@@ -1480,6 +1504,22 @@ interface as L<Net::Nostr::RelayStore> (duck-typed). When provided,
 C<max_events> is ignored (configure it on the store directly). Default: a new
 L<Net::Nostr::RelayStore> instance.
 
+If the store implements L<Net::Nostr::RelayStore/with_transaction>, the
+relay uses one transaction per non-ephemeral publication. Validation and
+C<on_event> run before the transaction. Duplicate and replacement checks,
+NIP-09 deletions, NIP-29 permission checks and generated group events share
+the transaction with the submitted event. The relay waits for commit
+before sending a successful C<OK> or broadcasting any of these events.
+Stores without this method retain their per-operation guarantees.
+
+A storage exception produces a negative C<OK> with C<error: event storage
+failed> and a local warning with the diagnostic. The relay does not retry
+or broadcast the event. If commit confirmation was lost, the write may
+already be durable. The relay discards reconciliation snapshots if a group
+update may have committed, including after a partial write to a legacy
+store. Delivery errors after commit warn locally and do not change the
+publication result.
+
 The relay checks read access before applying each initial C<REQ> limit.
 Overlapping filters count the same event toward each applicable limit but
 deliver it only once. C<COUNT> and C<NEG-OPEN> ignore limits and use the
@@ -1731,13 +1771,14 @@ Returns the storage backend object (L<Net::Nostr::RelayStore> by default).
 
 Returns a snapshot (array copy) of stored events, sorted by C<created_at>
 DESC then C<id> ASC. Mutating the returned arrayref does not affect the
-store. Reflects replaceable/addressable semantics (only the latest version
-of each replaceable or addressable event is retained). Ephemeral events
-are never stored.
+store. Normal publications retain only the latest replaceable or addressable
+event for each key and omit ephemeral events.
 
-Can also be used as a setter for backward compatibility. The setter clears
-the store and re-stores each event individually (duplicates are silently
-skipped, and C<max_events> eviction applies):
+The setter clears the store and inserts the supplied events as a single
+transaction when supported. It returns the supplied array reference and
+propagates storage exceptions. Like L</inject_event>, this bypasses
+validation, replacement rules, ephemeral filtering and broadcasts.
+Duplicate IDs are skipped and C<max_events> eviction applies.
 
     $relay->events([]);                   # clear all events
     $relay->events([$event1, $event2]);   # replace with given events
@@ -1747,8 +1788,9 @@ skipped, and C<max_events> eviction applies):
     my $ok = $relay->inject_event($event);
 
 Stores an event directly into the store without validation or broadcasting.
-Returns 1 on success, 0 if the event is a duplicate. Useful for tests and
-programmatic seeding of relay state.
+Returns 1 on success, 0 if the event is a duplicate. Uses a transaction
+when supported and propagates storage exceptions. This is for seeding
+trusted data and bypasses the relay's publication rules.
 
     my $relay = Net::Nostr::Relay->new(verify_signatures => 0);
     $relay->inject_event($event);  # 1

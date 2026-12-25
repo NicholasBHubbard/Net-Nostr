@@ -1168,4 +1168,63 @@ subtest 'delete_matching: a-tag deletion of replaceable respects pubkey' => sub 
     is $store->event_count, 1, 'event still in store';
 };
 
+subtest 'with_transaction commits normal returns and rejects nesting' => sub {
+    my $store = Net::Nostr::RelayStore->new;
+    my $event = make_event(kind => 1);
+    like dies { $store->with_transaction() }, qr/code reference/, 'missing callback';
+    like dies { $store->with_transaction([]) }, qr/code reference/, 'invalid callback';
+    my $stored = $store->with_transaction(sub { $store->store($event) });
+    is $stored, 1, 'returns the callback result';
+    is $store->get_by_id($event->id), $event, 'insert committed';
+    my @values = $store->with_transaction(sub { return (1, 2) });
+    is \@values, [1, 2], 'list context preserved';
+    my $calls = 0;
+    my $error = dies {
+        $store->with_transaction(sub {
+            $store->delete_by_id($event->id);
+            $store->with_transaction(sub { $calls++ });
+        });
+    };
+    like $error, qr/nested/, 'no nested transactions';
+    is $calls, 0, 'nested callback never runs';
+    is $store->get_by_id($event->id), $event, 'outer transaction rolled back';
+    my $false = $store->with_transaction(sub { $store->clear; return 0 });
+    is $false, 0, 'a false return is not an exception';
+    is $store->event_count, 0, 'clear committed';
+};
+
+subtest 'rollback restores all indexes, evictions and clear in reverse order' => sub {
+    my $store = Net::Nostr::RelayStore->new(max_events => 3);
+    my ($old, $new, $address) = (
+        make_event(kind => 0, created_at => 10, tags => [['t','old']]),
+        make_event(kind => 0, created_at => 20),
+        make_event(kind => 30023, created_at => 30, tags => [['d','id']]),
+    );
+    $store->store($_) for $old, $new, $address;
+    my $other = make_event(kind => 1, created_at => 40, tags => [['t','other']]);
+    my $error = bless {}, 'Local::Cause';
+    my $caught = dies {
+        $store->with_transaction(sub {
+            $store->store($other);
+            ok !$store->get_by_id($old->id), 'oldest evicted inside transaction';
+            $store->delete_matching($new->pubkey, [$new->id], ['30023:' . $address->pubkey . ':id'], 30);
+            is $store->all_events, [$other], 'read own deletes';
+            $store->clear;
+            $store->store($old);
+            die $error;
+        });
+    };
+    is $caught, $error, 'original exception preserved';
+    is $store->all_events, [$address, $new, $old], 'restores order and retention';
+    is $store->find_replaceable($new->pubkey, 0), $new, 'replacement index';
+    is $store->find_addressable($address->pubkey, 30023, 'id'), $address, 'address index';
+    is $store->get_by_id($other->id), undef, 'aborted insertion removed';
+    for my $filter ({'#t'=>['old']}, {kinds=>[0]}, {authors=>[$old->pubkey]}, {'#t'=>['other']}) {
+        my $f = Net::Nostr::Filter->new(%$filter);
+        is $store->query([$f]), [grep { $f->matches($_) } ($address, $new, $old)], 'secondary index';
+    }
+    $store->with_transaction(sub { $store->store($other) });
+    is $store->all_events, [$other, $address, $new], 'next commit still enforces capacity';
+};
+
 done_testing;
