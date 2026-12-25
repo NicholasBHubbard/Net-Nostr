@@ -1,5 +1,21 @@
 Unreleased
 
+  - Require Net::Nostr::Core 1.003001 for flag tags and consistent
+    matching of decimal kind strings across query and cursor paths.
+
+  - Add RelayStore::Test contract tests for interchangeable backends.
+    Count overlapping matches toward each query filter's limit before
+    deduplicating the results. Check each filter predicate independently,
+    call cursors in scalar context and check transactions for callback
+    replay and unintended nesting.
+
+  - Add history_cursor for local scans of retained events, including
+    expired events. Add Relay->each_visible for authorized reads with
+    per-filter limits, deduplication and optional cursor streaming.
+    Recheck access and expiration before delivery. Inherited memory scans
+    require a subclass read guard. Rolling back clear invalidates active
+    scans.
+
   - Add optional with_transaction support to relay stores. The default
     in-memory store now rolls back failed replacements, deletion requests,
     group updates and local batch writes, including capacity evictions.

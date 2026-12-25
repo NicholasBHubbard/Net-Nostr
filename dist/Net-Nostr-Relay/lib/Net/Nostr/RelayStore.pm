@@ -2,9 +2,12 @@ package Net::Nostr::RelayStore;
 
 use strictures 2;
 
+use Net::Nostr::Core 1.003001 ();
 use Net::Nostr::_ConstructorArgs ();
 
 use Carp qw(croak);
+use Scalar::Util qw(blessed);
+use Net::Nostr::Filter;
 
 sub new {
     my $class = shift;
@@ -28,6 +31,7 @@ sub new {
         _by_pubkey          => {},
         _by_tag             => {},
         _ordered            => [],
+        _generation         => 0,
     }, $class;
 
     return $self;
@@ -84,6 +88,7 @@ sub store {
 
     push @{$self->{_undo}}, sub { delete_by_id($_[0], $id) } if $self->{_undo};
 
+    $self->{_generation}++;
     # primary index
     $self->{_by_id}{$id} = $event;
 
@@ -152,6 +157,7 @@ sub delete_by_id {
 
     my $event = delete $self->{_by_id}{$id};
     return undef unless $event;
+    $self->{_generation}++;
     push @{$self->{_undo}}, sub { store($_[0], $event) } if $self->{_undo};
 
     # kind index
@@ -261,10 +267,12 @@ sub delete_matching {
 sub query {
     my ($self, $filters) = @_;
 
-    my %seen;
+    my %last_filter;
     my @results;
+    my $number = 0;
 
     for my $filter (@$filters) {
+        $number++;
         my $candidates = $self->_candidates_for($filter);
         my $limit = $filter->limit;
         my $count = 0;
@@ -272,10 +280,12 @@ sub query {
         for my $event (@$candidates) {
             last if defined $limit && $count >= $limit;
             next if $event->is_expired;
-            next if $seen{$event->id};
+            my $id = $event->id;
+            next if ($last_filter{$id} // 0) == $number;
             next unless $filter->matches($event);
-            $seen{$event->id} = 1;
-            push @results, $event;
+            # Charge a match to every filter, but emit it only once.
+            push @results, $event unless exists $last_filter{$id};
+            $last_filter{$id} = $number;
             $count++;
         }
     }
@@ -309,6 +319,40 @@ sub count {
     return $total;
 }
 
+# A subclass may need to block reads even when its memory index is intact.
+sub _check_history_read {
+    croak 'RelayStore subclasses must implement history_cursor or _check_history_read'
+        unless ref($_[0]) eq __PACKAGE__;
+}
+
+sub history_cursor {
+    my ($self, $filter) = @_;
+    croak 'history_cursor requires one Net::Nostr::Filter'
+        unless @_ == 2 && blessed($filter) && $filter->isa('Net::Nostr::Filter');
+    $self->_check_history_read;
+    my $selection = Net::Nostr::Filter->new($filter->to_hash);
+    my $remaining = $selection->limit;
+    my $generation = $self->{_generation};
+    my $i = 0;
+
+    # Walk the existing sorted index. A splice during iteration would
+    # otherwise silently repeat or skip events.
+    return sub {
+        return if defined $remaining && !$remaining;
+        $self->_check_history_read;
+        croak 'store changed during history scan' if $self->{_generation} != $generation;
+        my $rows = $self->{_ordered};
+        while ($i < @$rows) {
+            my $event = $rows->[$i++];
+            next unless $selection->matches($event);
+            $remaining-- if defined $remaining;
+            return $event;
+        }
+        $remaining = 0;
+        return;
+    };
+}
+
 sub all_events {
     my ($self) = @_;
     return [@{$self->{_ordered}}];
@@ -316,10 +360,14 @@ sub all_events {
 
 sub clear {
     my ($self) = @_;
+    $self->{_generation}++;
     if ($self->{_undo}) {
         my @indexes = qw(_by_id _by_pubkey_kind _by_pubkey_kind_dtag _by_kind _by_pubkey _by_tag _ordered);
         my @saved = @{$self}{@indexes};
-        push @{$self->{_undo}}, sub { @{$_[0]}{@indexes} = @saved };
+        push @{$self->{_undo}}, sub {
+            @{$_[0]}{@indexes} = @saved;
+            $_[0]->{_generation}++;
+        };
     }
     $self->{_by_id}              = {};
     $self->{_by_pubkey_kind}     = {};
@@ -637,7 +685,9 @@ Returns an arrayref of events matching any of the given filters (OR across
 filters, AND within each filter). Results are sorted by C<created_at> DESC
 then C<id> ASC. Expired events (NIP-40) are excluded. Events matching
 multiple filters are deduplicated. Each filter's C<limit> is respected
-independently. A C<limit> of 0 returns no events for that filter.
+independently. An event matching two filters counts toward both limits
+even though it appears only once. A C<limit> of 0 returns no events for
+that filter.
 
     my $results = $store->query([
         Net::Nostr::Filter->new(kinds => [1], limit => 10),
@@ -648,8 +698,39 @@ independently. A C<limit> of 0 returns no events for that filter.
 
     my $n = $store->count(\@filters);
 
-Like L</query> but returns only the count. Deduplicates across filters
-and skips expired events.
+Counts distinct matching events across filters. Ignores filter limits
+and excludes expired events.
+
+=head2 history_cursor
+
+    my $next = $store->history_cursor($filter);
+    my $event = $next->();
+
+Opens a local scan of retained events, B<including expired events>. Use
+this only for trusted local processing. It performs no authorization or
+signature checks. Use L<Net::Nostr::Relay/each_visible> for reads subject
+to relay access rules.
+
+Requires exactly one L<Net::Nostr::Filter> object, otherwise croaks. The
+cursor captures the filter at open, matches the same fields as L</query>
+and applies its limit, including zero. Results are ordered by descending
+C<created_at> and ascending C<id>. Call the returned code reference with
+no arguments in scalar context for each event. Exhaustion returns C<undef>
+on every subsequent call. Errors throw. Drop the reference to stop early.
+
+The memory store walks its ordered index without copying a result set.
+A selective filter can still examine every retained event. A successful
+insertion, deletion or C<clear> invalidates an active scan even if rolled
+back. The next read croaks to avoid skipping or repeating events. Finish
+reading before modifying the store. Rolling back C<clear> also invalidates
+a cursor opened after the clear and before the rollback.
+
+Subclasses must implement C<history_cursor> themselves or explicitly opt
+into the memory index by overriding C<_check_history_read>. This hook
+receives only the store and must throw if reading is unsafe, for example
+after a failed write to persistent storage. It runs at open and before
+each read until exhaustion. Its return value is ignored. Without either
+override, calling the inherited method croaks.
 
 =head2 all_events
 
@@ -685,6 +766,14 @@ C<delete_by_id>, C<delete_matching>, C<query>, C<count>, C<all_events>,
 C<event_count>, and C<clear>. No base class or role is required -- the
 interface is duck-typed.
 
+L</history_cursor> is optional. Implementations must provide a consistent
+scan or throw on invalidation, and release resources on early close.
+C<query_cursor> serves unexpired matches for the relay and has a separate
+contract documented in L<Net::Nostr::Relay>. The relay never substitutes a
+history scan for a public query.
+
+L<Net::Nostr::RelayStore::Test> provides reusable tests for these methods.
+
 C<with_transaction> is optional. The relay uses it on this class, on
 subclasses with an override, and on independent backends that implement
 it. Otherwise the relay calls the individual methods directly and a failed
@@ -708,6 +797,7 @@ unknown even though the backend must report an error.
 
 L<Net::Nostr::Relay>, L<Net::Nostr::Filter>, L<Net::Nostr::Event>,
 L<NIP-01|https://github.com/nostr-protocol/nips/blob/master/01.md>,
-L<NIP-09|https://github.com/nostr-protocol/nips/blob/master/09.md>
+L<NIP-09|https://github.com/nostr-protocol/nips/blob/master/09.md>,
+L<NIP-40|https://github.com/nostr-protocol/nips/blob/master/40.md>
 
 =cut
