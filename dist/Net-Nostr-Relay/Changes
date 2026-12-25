@@ -1,5 +1,21 @@
 Unreleased
 
+  - Add optional with_transaction support to relay stores. The default
+    in-memory store now rolls back failed replacements, deletion requests,
+    group updates and local batch writes, including capacity evictions.
+    RelayStore subclasses must override with_transaction to opt in.
+
+  - Reject incomplete group deletions. Resolve NIP-29 previous references
+    in a single pass using a cursor when available. Close Negentropy
+    sessions before local writes when group policy is enabled.
+
+  - Continue live delivery to other subscriptions after an authorization
+    check or send fails for one subscriber.
+
+  - Acknowledge and broadcast successful publications only after commit.
+    Report storage failures with a negative OK and keep diagnostics local.
+    Group policy exceptions now stringify to the client-facing reason.
+
   - Stream ordered candidates from optional store cursors for REQ, COUNT
     and Negentropy. Apply authorization before REQ limits and merge
     overlapping filters in timestamp and ID order. Existing stores

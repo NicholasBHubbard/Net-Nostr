@@ -37,11 +37,52 @@ sub max_events { $_[0]->{max_events} }
 
 sub event_count { scalar @{$_[0]->{_ordered}} }
 
+# Subclasses can have additional indexes or durable side effects that the
+# base journal cannot undo. Only an explicit override opts them in.
+sub _transaction_method {
+    my ($store) = @_;
+    my $method = $store->can('with_transaction') or return;
+    return if ref($store) ne __PACKAGE__ && $method == \&with_transaction;
+    return $method;
+}
+
+sub with_transaction {
+    my ($self, $code) = @_;
+    croak "transaction callback must be a code reference" unless ref($code) eq 'CODE';
+    croak "RelayStore subclasses must implement with_transaction explicitly"
+        unless _transaction_method($self);
+    croak "nested transactions are not supported" if $self->{_undo};
+
+    # Journal only changes, not a copy of the entire relay on every EVENT.
+    my @undo;
+    local $self->{_undo} = \@undo;
+    my $want = wantarray;
+    my (@result, $result);
+    my $ok = eval {
+        if (!defined $want) { $code->() }
+        elsif ($want)       { @result = $code->() }
+        else                { $result = $code->() }
+        1;
+    };
+    if (!$ok) {
+        my $error = $@;
+        # Undo eviction before the insertion which caused it. Temporarily
+        # exceeding capacity here must not evict another event.
+        local $self->{_undo};
+        local $self->{max_events};
+        $_->($self) for reverse @undo;
+        die $error;
+    }
+    return $want ? @result : $result;
+}
+
 sub store {
     my ($self, $event) = @_;
 
     my $id = $event->id;
     return 0 if exists $self->{_by_id}{$id};
+
+    push @{$self->{_undo}}, sub { delete_by_id($_[0], $id) } if $self->{_undo};
 
     # primary index
     $self->{_by_id}{$id} = $event;
@@ -111,6 +152,7 @@ sub delete_by_id {
 
     my $event = delete $self->{_by_id}{$id};
     return undef unless $event;
+    push @{$self->{_undo}}, sub { store($_[0], $event) } if $self->{_undo};
 
     # kind index
     delete $self->{_by_kind}{$event->kind}{$id};
@@ -274,6 +316,11 @@ sub all_events {
 
 sub clear {
     my ($self) = @_;
+    if ($self->{_undo}) {
+        my @indexes = qw(_by_id _by_pubkey_kind _by_pubkey_kind_dtag _by_kind _by_pubkey _by_tag _ordered);
+        my @saved = @{$self}{@indexes};
+        push @{$self->{_undo}}, sub { @{$_[0]}{@indexes} = @saved };
+    }
     $self->{_by_id}              = {};
     $self->{_by_pubkey_kind}     = {};
     $self->{_by_pubkey_kind_dtag} = {};
@@ -484,6 +531,27 @@ C<created_at>) is evicted. Must be a positive integer. Defaults to unlimited.
 
 =head1 METHODS
 
+=head2 with_transaction
+
+    my $stored = $store->with_transaction(sub { $store->store($event) });
+
+Runs a code reference once, synchronously, with no arguments. Reads on
+this store see earlier writes in the callback. A normal return commits,
+even for a false value. The callback receives the caller's scalar, list
+or void context and its return value passes through unchanged.
+
+A missing or non-code argument or a nested transaction croaks. If the
+callback dies, the in-memory store undoes insertions, deletions, evictions
+and C<clear>, restores its indexes and rethrows the original exception.
+This does not validate events or undo changes to event objects themselves.
+Use trusted events and do not yield to the event loop inside a transaction.
+
+The journal covers only this class's indexes. A subclass must override
+C<with_transaction> to opt in. Calling the inherited method directly on a
+subclass croaks before invoking the callback. An override can delegate to
+C<SUPER::with_transaction> for the in-memory indexes and must also cover
+any additional state or persistent writes.
+
 =head2 store
 
     my $ok = $store->store($event);
@@ -616,6 +684,25 @@ C<store>, C<get_by_id>, C<find_replaceable>, C<find_addressable>,
 C<delete_by_id>, C<delete_matching>, C<query>, C<count>, C<all_events>,
 C<event_count>, and C<clear>. No base class or role is required -- the
 interface is duck-typed.
+
+C<with_transaction> is optional. The relay uses it on this class, on
+subclasses with an override, and on independent backends that implement
+it. Otherwise the relay calls the individual methods directly and a failed
+publication can leave partial changes.
+
+A backend implementing L</with_transaction> must use the same transaction
+for all reads and writes on the store during the callback. Serialize
+conflicting operations or abort one of them. This includes decisions based
+on absent rows, such as two writers competing to create the first event
+for a replaceable key or address. Protect duplicate checks, replacements,
+deletion targets and group authorization and state updates together.
+The backend chooses the locking or isolation mechanism.
+
+Return the callback result only after a successful commit. Throw on storage
+errors, including begin and commit failures. On callback failure, roll back
+and rethrow the original exception, preserving exception objects. Never
+replay the callback. A disconnect during commit may leave the outcome
+unknown even though the backend must report an error.
 
 =head1 SEE ALSO
 
