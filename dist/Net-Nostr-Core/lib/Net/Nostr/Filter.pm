@@ -136,7 +136,8 @@ sub matches {
             # Build hash set of event's tag values for this letter
             my %event_vals;
             for my $tag (@{ $event->_tags }) {
-                $event_vals{$tag->[1]} = 1 if $tag->[0] eq $letter;
+                next unless @$tag >= 2 && $tag->[0] eq $letter;
+                $event_vals{$tag->[1]} = 1;
             }
             my $found = 0;
             for my $fv (@$filter_values) {
@@ -290,6 +291,8 @@ L</parse_search_extensions>.
     my $bool = $filter->matches($event);
 
 Returns true if the event matches all conditions in this filter.
+A tag filter compares only the first value after the tag name. Tags with
+no value are skipped. An explicit empty string is a value.
 When C<search> is set, performs case-insensitive matching of all search terms
 against the event's C<content> field. Extension pairs (C<key:value>) in the
 search string are ignored for client-side matching.

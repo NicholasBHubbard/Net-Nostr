@@ -837,4 +837,12 @@ subtest 'invalid multi-letter tag names rejected' => sub {
          'bare # rejected');
 };
 
+subtest 'a tag with no value does not match an empty string or hide later values' => sub {
+    my $filter = Net::Nostr::Filter->new('#t' => ['']);
+    my $flag = Net::Nostr::Event->new(%BASE_EVENT, tags => [[], ['t']]);
+    my $empty = Net::Nostr::Event->new(%BASE_EVENT, tags => [['t'], ['t','']]);
+    ok(!$filter->matches($flag), 'no first value');
+    ok($filter->matches($empty), 'explicit empty first value still matches');
+};
+
 done_testing;

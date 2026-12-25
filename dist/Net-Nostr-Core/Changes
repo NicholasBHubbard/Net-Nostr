@@ -1,3 +1,8 @@
+Unreleased
+
+  - Skip tags without a first value when matching filters. A flag tag
+    no longer interrupts a query or hides a later matching tag.
+
 1.003000   2026-12-25
 
   - Raise the minimum supported Perl version from 5.16 to 5.36.
