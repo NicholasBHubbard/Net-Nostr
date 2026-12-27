@@ -9,6 +9,7 @@ use Net::Nostr::Core 1.003001 ();
 use Net::Nostr::_ConstructorArgs ();
 use Net::Nostr::Event;
 use Net::Nostr::Filter;
+use Net::Nostr::RelayStore ();
 use subs qw(dbh);
 use Class::Tiny qw(dbh);
 
@@ -462,36 +463,13 @@ sub all_events {
     return \@events;
 }
 
-# Merge one head per filter. Each cursor spends its own limit before
-# deduplication. COUNT needs neither a result array nor a seen-ID set.
 sub _union {
     my ($self, $filters, $results) = @_;
     croak 'filters must be an array reference' unless ref($filters) eq 'ARRAY';
     $self->_db;
-    my @streams;
-    for my $filter (@$filters) {
-        my $next = $self->_cursor($filter, 0, !$results);
-        my $head = $next->();
-        push @streams, [$head, $next] if $head;
-    }
-    my $n = 0;
-    while (@streams) {
-        my $first = $streams[0][0];
-        for my $stream (@streams) {
-            my $event = $stream->[0];
-            $first = $event if $event->created_at > $first->created_at
-                || ($event->created_at == $first->created_at && $event->id lt $first->id);
-        }
-        push @$results, $first if $results;
-        $n++;
-        for my $i (reverse 0..$#streams) {
-            my $stream = $streams[$i];
-            next unless $stream->[0]->id eq $first->id;
-            $stream->[0] = $stream->[1]->();
-            splice @streams, $i, 1 unless $stream->[0];
-        }
-    }
-    return $n;
+    return Net::Nostr::RelayStore::_merge_cursors(
+        $results, map { $self->_cursor($_, 0, !$results) } @$filters
+    );
 }
 
 sub query {

@@ -1,0 +1,5 @@
+Unreleased (0.001000)
+
+  - Add an optional PostgreSQL relay store with explicit schema
+    deployment, serializable event and application writes on one DBI
+    handle, indexed queries and server cursors for retained history.
