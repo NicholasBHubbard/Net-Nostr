@@ -48,4 +48,16 @@ is_deeply($relay->{delivered}, [$old->id, $new->id], 'relay can publish after re
 is($store->get_by_id($old->id), undef, 'relay chooses to remove the old version');
 is($store->event_count, 1, 'only the replacement remains');
 
+$db->do(q{CREATE TRIGGER suppress BEFORE DELETE ON nostr_events BEGIN SELECT RAISE(IGNORE); END});
+my $replacement = event(30, kind => 30023, tags => [['d', 'post']]);
+{
+    my @warnings;
+    local $SIG{__WARN__} = sub { push @warnings, @_ };
+    $relay->_handle_event('c', $replacement);
+    like(join('', @warnings), qr/delet/i, 'suppressed replacement delete logged');
+}
+is_deeply($peer->[-1], ['OK', $replacement->id, JSON::false, 'error: event storage failed'],
+    'suppressed delete rejects replacement');
+is_deeply($relay->{delivered}, [$old->id, $new->id], 'no failed replacement broadcast');
+is($store->event_count, 1, 'replacement did not leave two versions');
 done_testing;

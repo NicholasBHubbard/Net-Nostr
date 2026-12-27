@@ -1,5 +1,8 @@
 Unreleased (1.004000)
 
+  - Preserve large decimal bounds in authorized reads and large limits
+    in retained history scans.
+
   - Document Net::Nostr::RelayStore::SQLite as an optional persistent
     store. Only that distribution requires DBI and DBD::SQLite.
 

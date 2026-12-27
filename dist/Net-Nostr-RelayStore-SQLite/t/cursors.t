@@ -50,7 +50,7 @@ my $decoded = 0;
     is($decoded, 0, 'no event hydration at open');
     is($next->()->created_at, 80, 'first row includes expired');
     is($decoded, 1, 'only first event decoded');
-    ok($dbh->{ActiveKids}, 'statement active');
+    is($dbh->{ActiveKids}, 0, 'no statement pins authorization reads between rows');
     undef $next;
     is($dbh->{ActiveKids}, 0, 'dropping callback releases statement');
     $sql->query([$tag]);
@@ -84,7 +84,12 @@ eval {
 eval { $leaked->() };
 like($@, qr/changed|invalidated/, 'scans cannot escape a rollback');
 $dbh->do(q{UPDATE nostr_events SET body = '{}' WHERE created_at = 60});
-eval { $sql->query_cursor($all)->() };
+my $corrupt = $sql->query_cursor(Net::Nostr::Filter->new(since => 60, until => 60));
+eval { $corrupt->() };
 like($@, qr/stored event/, 'corruption is not exhaustion');
+
+my $retry = eval { $corrupt->() };
+is($@, '', 'a failed scan does not restart at the same corrupt row');
+is($retry, undef, 'failed cursor stays closed');
 
 done_testing;

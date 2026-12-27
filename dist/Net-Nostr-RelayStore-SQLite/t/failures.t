@@ -99,4 +99,48 @@ subtest 'failed cleanup cannot expose uncommitted rows' => sub {
     is($other->event_count, 0, 'clean after explicit recovery');
 };
 
+subtest 'changes to the borrowed handle cannot corrupt tag indexes' => sub {
+    my $store = store_for();
+    my $db = $store->dbh;
+    $store->store($event);
+    $db->do('PRAGMA count_changes = ON');
+    plan skip_all => 'SQLite omits count_changes' unless $db->selectrow_array('PRAGMA count_changes');
+    eval { $store->store($bad) };
+    like($@, qr/count_changes/, 'standalone insert refused');
+    eval { $store->delete_matching($event->pubkey, [$event->id], [], 0) };
+    like($@, qr/count_changes/, 'bulk delete refused');
+    $db->do('PRAGMA count_changes = OFF');
+    is($store->get_by_id($bad->id), undef, 'no orphan body');
+    ok($store->get_by_id($event->id), 'no unreported deletion');
+    eval {
+        $store->with_transaction(sub {
+            $store->clear;
+            $db->do('PRAGMA count_changes = ON');
+            $store->store($bad);
+        });
+    };
+    like($@, qr/count_changes/, 'recheck settings within transaction');
+    $db->do('PRAGMA count_changes = OFF');
+    is($store->count([Net::Nostr::Filter->new('#t' => ['one'])]), 1, 'original tag restored');
+    is($store->event_count, 1, 'original body restored');
+};
+
+subtest 'ignored deletes must abort a mutation' => sub {
+    my $store = store_for();
+    my $second = event(2, kind => 0);
+    $store->store($_) for $event, $second;
+    $store->dbh->do(q{CREATE TRIGGER keep_metadata BEFORE DELETE ON nostr_events
+                      WHEN OLD.kind = 0 BEGIN SELECT RAISE(IGNORE); END});
+    for my $case (
+        ['single', sub { $store->delete_by_id($second->id) }],
+        ['explicit IDs', sub { $store->delete_matching($event->pubkey, [$event->id, $second->id], [], 0) }],
+        ['coordinate', sub { $store->delete_matching($event->pubkey, [$event->id],
+            ['0:' . $second->pubkey . ':'], 2) }],
+        ['clear', sub { $store->clear }],
+    ) {
+        eval { $case->[1]->() };
+        like($@, qr/delet|clear/i, "$case->[0] detects suppression");
+        is($store->event_count, 2, "$case->[0] rolled back in full");
+    }
+};
 done_testing;

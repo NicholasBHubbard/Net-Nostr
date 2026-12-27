@@ -858,4 +858,20 @@ subtest 'a tag with no value does not match an empty string or hide later values
     ok($filter->matches($empty), 'explicit empty first value still matches');
 };
 
+subtest 'local filter copies preserve the full decimal range' => sub {
+    my $huge = '9' x 21;
+    my $original = Net::Nostr::Filter->new(since => '001', until => $huge,
+        limit => '00', kinds => [1], '#t' => ['one']);
+    my $args = $original->_copy_args;
+    my $copy = Net::Nostr::Filter->new($args);
+    is($copy->until, $huge, 'no floating point conversion before reconstruction');
+    is($copy->since, '1', 'canonical decimal bound');
+    is($copy->limit, '0', 'zero stays false');
+    $args->{kinds}[0] = 2;
+    $args->{'#t'}[0] = 'two';
+    is($original->kinds, [1], 'independent list');
+    is($original->tag_filter('t'), ['one'], 'independent tag values');
+    is($original->limit, '00', 'caller untouched');
+};
+
 done_testing;

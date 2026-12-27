@@ -112,4 +112,26 @@ subtest 'an independent writer cannot change a running WAL snapshot' => sub {
     is($reader->event_count, 1, 'subsequent read sees new state');
 };
 
+subtest 'large history never mixes WAL versions' => sub {
+    my $path = "$dir/pages.db";
+    my $writer = store_for(connect_db($path));
+    plan skip_all => 'WAL unavailable' unless $writer->dbh->selectrow_array('PRAGMA journal_mode = WAL') eq 'wal';
+    my $reader = store_for(connect_db($path));
+    $writer->with_transaction(sub {
+        for (1..256) {
+            $writer->store(Net::Nostr::Event->new(
+                pubkey => $original->pubkey, kind => 1, created_at => $_, content => "event $_",
+            ));
+        }
+    });
+    my $next = $reader->history_cursor(Net::Nostr::Filter->new);
+    is($next->()->created_at, 256, 'started original scan');
+    $writer->clear;
+    $writer->store(event(0));
+    my @times;
+    eval { while (my $e = $next->()) { push @times, $e->created_at } };
+    like($@, qr/changed|invalidated/, 'stop before reading from a changed database');
+    is_deeply(\@times, [reverse((256 - @times)..255)], 'only original contiguous rows returned');
+    is(scalar $next->(), undef, 'invalidation releases the cursor');
+};
 done_testing;

@@ -30,6 +30,14 @@ sub _check_handle {
     return $dbh;
 }
 
+# With count_changes enabled SQLite returns a result set for DML.
+# DBI can then report zero affected rows for a successful insert.
+sub _check_row_counts {
+    my ($dbh) = @_;
+    croak 'SQLite PRAGMA count_changes must be OFF'
+        if $dbh->selectrow_array('PRAGMA count_changes');
+}
+
 sub new {
     my $class = shift;
     my %args = Net::Nostr::_ConstructorArgs::normalize(@_);
@@ -48,6 +56,7 @@ sub new {
     croak 'dbh must be a SQLite DBI handle'
         unless blessed($dbh) && $dbh->isa('DBI::db') && $dbh->{Driver}{Name} eq 'SQLite';
     _check_handle($dbh);
+    _check_row_counts($dbh);
     return bless { dbh => $dbh, writing => 0 }, $class;
 }
 
@@ -110,8 +119,9 @@ sub _transaction {
 
 sub _write {
     my ($self, $code) = @_;
+    my $dbh = $self->_db;
+    _check_row_counts($dbh);
     return scalar $self->with_transaction($code) unless $self->{writing};
-    $self->_db;
     # A caught failure in a multi-statement operation must still abort
     # the transaction, e.g. after inserting the body but before its tags.
     my $result;
@@ -127,18 +137,18 @@ sub deploy_schema {
     my ($self) = @_;
     my $dbh = $self->{dbh};
     _check_handle($dbh);
+    _check_row_counts($dbh);
     $self->{ready} = 0;
     $self->_transaction(sub {
         if ($dbh->selectrow_array(q{SELECT 1 FROM sqlite_master WHERE name = 'nostr_schema'})) {
             my $versions = $dbh->selectcol_arrayref('SELECT version FROM nostr_schema');
             croak 'unsupported Nostr schema version' unless @$versions == 1 && $versions->[0] eq '1';
-            my $objects = $dbh->selectall_hashref(
-                q{SELECT name, type FROM sqlite_master WHERE name GLOB 'nostr_*'}, 'name');
+            my %objects = map { $_->[0] => $_->[1] } @{$dbh->selectall_arrayref(
+                q{SELECT name, type FROM sqlite_master WHERE name GLOB 'nostr_*'})};
             for my $index (qw(nostr_time nostr_kind nostr_author nostr_coordinate nostr_event_tags)) {
-                croak "missing index $index" unless $objects->{$index} && $objects->{$index}{type} eq 'index';
+                croak "missing index $index" unless ($objects{$index} // '') eq 'index';
             }
-            croak 'missing trigger nostr_delete_tags' unless $objects->{nostr_delete_tags}
-                && $objects->{nostr_delete_tags}{type} eq 'trigger';
+            croak 'missing trigger nostr_delete_tags' unless ($objects{nostr_delete_tags} // '') eq 'trigger';
             $dbh->do('SELECT id, pubkey, kind, created_at, d_tag, body FROM nostr_events LIMIT 0');
             $dbh->do('SELECT name, value, created_at, event_id FROM nostr_tags LIMIT 0');
             return;
@@ -230,7 +240,12 @@ sub get_by_id {
 
 sub _latest {
     my ($self, $pk, $kind, $d) = @_;
-    my @row = $self->_db->selectrow_array(q{
+    my $dbh = $self->_db;
+    # An application SELECT on a borrowed handle can pin an old WAL
+    # snapshot even with AutoCommit enabled. Never authorize from it.
+    croak 'active statement may hold an obsolete SQLite snapshot'
+        if !$self->{writing} && $dbh->{ActiveKids};
+    my @row = $dbh->selectrow_array(q{
         SELECT id, body FROM nostr_events WHERE pubkey = ? AND kind = ? AND d_tag = ?
         ORDER BY created_at DESC, id LIMIT 1
     }, undef, $pk, $kind, _value($d));
@@ -253,9 +268,24 @@ sub delete_by_id {
     my ($self, $id) = @_;
     return $self->_write(sub {
         my $event = $self->get_by_id($id) or return undef;
-        $self->_db->do('DELETE FROM nostr_events WHERE id = ?', undef, $id);
+        my $rows = $self->_db->do('DELETE FROM nostr_events WHERE id = ?', undef, $id);
+        croak 'event deletion suppressed' unless $rows == 1;
         return $event;
     });
+}
+
+# A BEFORE DELETE trigger can silently skip individual rows. Check the
+# same predicate inside the write transaction to distinguish a skipped
+# deletion from an absent, foreign or already-deleted reference.
+sub _delete_set {
+    my ($dbh, $predicate) = @_;
+    my $delete = $dbh->prepare("DELETE FROM nostr_events WHERE $predicate");
+    my $remains = $dbh->prepare("SELECT 1 FROM nostr_events WHERE $predicate LIMIT 1");
+    return sub {
+        my $rows = $delete->execute(@_);
+        croak 'event deletion suppressed' if $dbh->selectrow_array($remains, undef, @_);
+        return 0 + $rows;
+    };
 }
 
 sub delete_matching {
@@ -269,14 +299,12 @@ sub delete_matching {
     my $dbh = $self->_db;
     return $self->_write(sub {
         my $count = 0;
-        my $by_id = $dbh->prepare('DELETE FROM nostr_events WHERE id = ? AND pubkey = ? AND kind <> 5');
-        $count += $by_id->execute($_, $pk) for @$ids;
-        my $by_address = $dbh->prepare(q{
-            DELETE FROM nostr_events WHERE pubkey = ? AND kind = ? AND d_tag = ? AND created_at <= ?
-        });
+        my $by_id = _delete_set($dbh, 'id = ? AND pubkey = ? AND kind <> 5');
+        $count += $by_id->($_, $pk) for @$ids;
+        my $by_address = _delete_set($dbh, 'pubkey = ? AND kind = ? AND d_tag = ? AND created_at <= ?');
         for my $address (@$addresses) {
             next unless defined($address) && !ref($address) && $address =~ /\A(0|[1-9][0-9]{0,4}):\Q$pk\E:(.*)\z/s;
-            $count += $by_address->execute($pk, $1, _value($2), $before);
+            $count += $by_address->($pk, $1, _value($2), $before);
         }
         return $count;
     });
@@ -285,7 +313,9 @@ sub delete_matching {
 sub clear {
     my ($self) = @_;
     return $self->_write(sub {
-        $self->_db->do('DELETE FROM nostr_events');
+        my $dbh = $self->_db;
+        $dbh->do('DELETE FROM nostr_events');
+        croak 'clear suppressed' if $dbh->selectrow_array('SELECT 1 FROM nostr_events LIMIT 1');
         return 1;
     });
 }
@@ -293,54 +323,66 @@ sub clear {
 # Choose an ordered driving index so SQLite need not sort an unbounded
 # result set before yielding its first row. Only an explicit, bounded ID
 # list can require a temporary sort. The filter remains the final check.
+use constant _PAGE_SIZE => 32;
+
 sub _scan_sql {
-    my ($args) = @_;
+    my ($args, $after) = @_;
     my (@where, @bind);
     my @tags = sort grep { /^#/ } keys %$args;
     my ($tag) = grep { @{$args->{$_}} == 1 } @tags;
     my $source = 'nostr_events AS e';
-    my $order = 'e.created_at DESC, e.id';
-    my $timeline = 'e';
-    if ($args->{ids} && @{$args->{ids}} <= 900) {
+    my ($time, $id) = ('e.created_at', 'e.id');
+    my $by_id = $args->{ids} && @{$args->{ids}} <= 900;
+    if ($by_id) {
         # Exact IDs have their own unique index.
         $tag = undef;
     } elsif ($tag) {
         $source = 'nostr_tags AS t CROSS JOIN nostr_events AS e';
         push @where, 't.name = ?', 't.value = ?', 'e.id = t.event_id';
         push @bind, substr($tag, 1), _value($args->{$tag}[0]);
-        $order = 't.created_at DESC, t.event_id';
-        $timeline = 't';
-    } else {
-        my $index = $args->{authors} && @{$args->{authors}} == 1 ? 'nostr_author'
-                  : $args->{kinds} && @{$args->{kinds}} == 1 ? 'nostr_kind' : 'nostr_time';
-        $source .= " INDEXED BY $index";
+        ($time, $id) = ('t.created_at', 't.event_id');
     }
     for my $bound (qw(since until)) {
         next unless defined $args->{$bound};
         my $op = $bound eq 'since' ? '>=' : '<=';
-        push @where, "$timeline.created_at $op ?";
+        push @where, "$time $op ?";
         push @bind, $args->{$bound};
     }
 
+    # Reserve the bounded ID list or single-value index predicates
+    # before spending the bind budget on other lists.
     # Stay below the 999-variable limit of older SQLite builds. Large
     # lists and search use Filter::matches on the streamed candidates.
     my %columns = (ids => 'id', authors => 'pubkey', kinds => 'kind');
-    for my $field (qw(ids authors kinds), @tags) {
+    my @fields = grep { exists $args->{$_} } qw(ids authors kinds);
+    @fields = sort { @{$args->{$a}} <=> @{$args->{$b}} } @fields unless $by_id;
+    my $index;
+    for my $field (@fields, @tags) {
         next if defined $tag && $field eq $tag;
-        my $values = $args->{$field} or next;
+        my $values = $args->{$field};
         next if @bind + @$values + 1 > 950 || @where > 100;
         my $list = join ',', ('?') x @$values;
         if (my $column = $columns{$field}) {
             push @where, "e.$column IN ($list)";
             push @bind, @$values;
+            $index //= $field eq 'authors' ? 'nostr_author' : 'nostr_kind'
+                if @$values == 1 && $field ne 'ids';
         } else {
             push @where, "EXISTS (SELECT 1 FROM nostr_tags AS x WHERE x.event_id = e.id
                           AND x.name = ? AND x.value IN ($list))";
             push @bind, substr($field, 1), map { _value($_) } @$values;
         }
     }
+    unless (defined $tag || $by_id) {
+        $source .= ' INDEXED BY ' . ($index // 'nostr_time');
+    }
+    if ($after) {
+        push @where, "$time <= ? AND ($time < ? OR $id > ?)";
+        push @bind, $after->[0], @$after;
+    }
     my $where = @where ? ' WHERE ' . join(' AND ', @where) : '';
-    return ("SELECT e.id, e.body FROM $source$where ORDER BY $order", @bind);
+    my $sql = "SELECT e.id, e.body, e.created_at FROM $source$where ORDER BY $time DESC, $id";
+    return ("$sql LIMIT " . _PAGE_SIZE, @bind);
 }
 
 sub _filter {
@@ -353,35 +395,50 @@ sub _filter {
 sub _cursor {
     my ($self, $filter, $history, $unlimited) = @_;
     my $dbh = $self->_db;
-    my $args = _filter($filter)->to_hash;
+    my $args = _filter($filter)->_copy_args;
     my $selection = Net::Nostr::Filter->new($args);
-    my $remaining = $unlimited ? undef : $selection->limit;
-    return sub { return undef } if defined $remaining && !$remaining;
-    my ($sql, @bind) = _scan_sql($args);
-    my $sth = $dbh->prepare($sql);
-    $sth->execute(@bind);
-    my $changes = $dbh->selectrow_array('SELECT total_changes()');
-    my $transaction = $self->{writing};
+    my $limit = $unlimited ? undef : $selection->limit;
+    return sub { return undef } if defined $limit && !$limit;
 
-    # A statement holds its SQLite read snapshot across calls. Mutating
-    # that same connection during a scan has undefined visibility.
+    my $changes = $dbh->selectrow_array('SELECT total_changes()');
+    my $version = $dbh->selectrow_array('PRAGMA main.data_version');
+    my $transaction = $self->{writing};
+    my ($page, $after, $emitted) = ([], undef, 0);
+
+    # Never leave a SELECT open across an authorization lookup or callback.
+    # Buffer one bounded page of raw rows, then resume after its final key.
     return sub {
-        return undef unless $sth;
+        return undef unless $page;
+        # Only save state on success. An exception closes the cursor.
+        my $rows = $page;
+        undef $page;
         $self->_db;
-        if ($transaction != $self->{writing}
-            || $changes != $dbh->selectrow_array('SELECT total_changes()')) {
-            undef $sth;
-            croak 'database changed during cursor scan';
-        }
-        while (my $row = $sth->fetchrow_arrayref) {
-            my $event = _decode(@$row);
-            next if !$history && $event->is_expired;
-            next unless $selection->matches($event);
-            undef $sth if defined $remaining && --$remaining == 0;
+        croak 'database changed during cursor scan'
+            if $transaction != $self->{writing}
+            || $changes != $dbh->selectrow_array('SELECT total_changes()');
+
+        while (1) {
+            unless (@$rows) {
+                my ($sql, @bind) = _scan_sql($args, $after);
+                $rows = $dbh->selectall_arrayref($sql, undef, @bind);
+                # Check after the statement closes, so a concurrent commit
+                # cannot slip between the check and the start of the page.
+                croak 'database changed during cursor scan'
+                    if $version != $dbh->selectrow_array('PRAGMA main.data_version');
+                return undef unless @$rows;
+                $after = @$rows == _PAGE_SIZE ? [@{$rows->[-1]}[2, 0]] : undef;
+            }
+            my ($id, $body) = @{shift @$rows};
+            my $event = _decode($id, $body);
+            my $last = !@$rows && !$after;
+            if ((!$history && $event->is_expired) || !$selection->matches($event)) {
+                return undef if $last;
+                next;
+            }
+            $emitted++;
+            $page = $rows unless $last || (defined $limit && $emitted >= $limit);
             return $event;
         }
-        undef $sth;
-        return undef;
     };
 }
 
@@ -492,6 +549,11 @@ C<PrintError> disabled. SQLite can create the file at connection time.
 C<dbh> must be a connected L<DBD::SQLite> database handle with
 C<AutoCommit> and C<RaiseError> enabled, no active transaction, and no
 C<HandleError> or C<HandleSetErr> callbacks. Keep these settings in place.
+C<PRAGMA count_changes> must be off. Construction, schema deployment and
+event mutations reject it when enabled because it changes how SQLite
+reports affected rows. The store leaves this setting and the caller's
+C<FetchHashKeyName> convention unchanged.
+
 The store uses the supplied connection directly and never disconnects it.
 DBI releases a connection when the last reference goes away. The caller
 owns any busy timeout, journal mode, durability and foreign key settings.
@@ -503,7 +565,9 @@ each new store, including after reopening an existing database.
 
 Returns the same DBI handle used by the store. The accessor is read-only.
 Do not replace, disconnect or change transaction settings on this handle
-during an operation. Open a separate connection in each process.
+during an operation. Finish application queries before relay reads.
+An active statement on this connection can keep an old snapshot visible
+even with C<AutoCommit> enabled. Open a separate connection in each process.
 
 =head2 deploy_schema
 
@@ -576,16 +640,22 @@ Point and coordinate lookups include expired events.
 Takes a public key and replaceable kind. Returns the newest retained
 version or C<undef>. Equal timestamps favor the lowest event ID.
 
+Outside a store transaction both coordinate lookups throw if the handle
+has an active statement. This prevents a relay from using stale group
+metadata to grant access. Inside a transaction the lookups see its writes.
+
 =head2 find_addressable
 
 Takes a public key, addressable kind and identifier. Uses the first C<d>
 tag, defaulting to the empty string. Returns the newest retained version
-with the same tie rule as L</find_replaceable>, or C<undef>.
+with the same tie rule and active statement restriction as
+L</find_replaceable>, or C<undef>.
 
 =head2 delete_by_id
 
 Takes an ID. Removes its event and tag index entries and returns the
-removed event, or C<undef> if absent.
+removed event, or C<undef> if absent. If a trigger suppresses deletion
+of the event, the operation throws and aborts the transaction.
 
 =head2 delete_matching
 
@@ -595,10 +665,13 @@ integer cutoff. Returns the number of distinct deleted events. Follows
 L<Net::Nostr::RelayStore/delete_matching> for ownership, preservation
 of deletion requests and inclusive coordinate cutoffs. Explicit IDs have
 no cutoff. Duplicate and unmatched references have no additional effect.
+If a matching event remains after deletion, the operation throws and
+aborts the whole transaction, including earlier deletions.
 
 =head2 clear
 
 Deletes all retained Nostr events and their tag entries. Returns 1.
+If any event remains, throws and aborts the transaction.
 
 =head2 event_count
 
@@ -618,6 +691,8 @@ Takes an array reference of L<Net::Nostr::Filter> objects. Returns an
 array reference of distinct, unexpired matches, newest first and then
 lowest ID first. Filters are combined by union. Each filter spends its
 limit independently before deduplication. A zero limit selects nothing.
+Queries, counts and cursors preserve decimal filter bounds and limits
+without converting them to floating point when copying the filter.
 
 =head2 count
 
@@ -642,13 +717,21 @@ processing. For example, collect up to ten retained note IDs.
     while (my $row = $next->()) { push @seen, $row->id }
 
 Both cursors capture the filter at open. Call with no arguments in scalar
-context to read one event or C<undef> at exhaustion. Errors throw.
-Drop the code reference to close early. Cursors can be interleaved with
-other cursors and point reads. Each active statement holds a SQLite read
-snapshot, which can delay writers or WAL checkpoints. Finish reading
-before writing on the same connection or leaving the transaction.
-Changes on that connection, even in application tables, can invalidate
-a cursor and make its next read throw.
+context to read one event or C<undef> at exhaustion. Errors throw and
+close the cursor. Drop the code reference to close early.
+
+Each cursor buffers up to 32 raw rows and decodes events on demand.
+Cursors can be interleaved with other cursors and point reads.
+Each closes its SQL statement before returning an event so relay access
+checks can see newly committed group metadata during a history scan.
+
+A commit on another connection can leave buffered rows available.
+Before using a new page, the cursor checks SQLite's C<data_version>
+and throws if the database changed since the cursor opened. This can
+interrupt a query, count or history scan even after partial delivery.
+Changes to unrelated application tables can also invalidate the scan.
+Finish reading before writing on the same connection or leaving the
+transaction. Either can make the next cursor call throw.
 
 SQLite indexes IDs, authors, kinds, timestamps, coordinates and first
 tag values. The full filter is checked in Perl to preserve search and
@@ -661,6 +744,7 @@ operations are synchronous and can block the relay event loop.
 L<Net::Nostr::Relay>, L<Net::Nostr::RelayStore>, L<DBI>, L<DBD::SQLite>,
 L<NIP-01|https://github.com/nostr-protocol/nips/blob/master/01.md>,
 L<NIP-09|https://github.com/nostr-protocol/nips/blob/master/09.md>,
+L<NIP-29|https://github.com/nostr-protocol/nips/blob/master/29.md>,
 L<NIP-40|https://github.com/nostr-protocol/nips/blob/master/40.md>,
 L<NIP-45|https://github.com/nostr-protocol/nips/blob/master/45.md>,
 L<NIP-50|https://github.com/nostr-protocol/nips/blob/master/50.md>

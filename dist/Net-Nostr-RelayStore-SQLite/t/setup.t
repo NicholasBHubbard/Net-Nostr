@@ -63,4 +63,22 @@ $broken->dbh->do('DROP TRIGGER nostr_delete_tags');
 eval { $broken->deploy_schema };
 like($@, qr/nostr_delete_tags/, 'reject partial schema without tag cleanup');
 
+subtest 'schema checks respect caller fetch settings' => sub {
+    my $db = connect_db(':memory:', FetchHashKeyName => 'NAME_uc');
+    my $store = store_for($db);
+    ok(eval { $store->deploy_schema }, 'verify existing schema with uppercase keys') or diag $@;
+    is($db->{FetchHashKeyName}, 'NAME_uc', 'fetch convention left untouched');
+    $db->do('DROP INDEX nostr_kind');
+    eval { $store->deploy_schema };
+    like($@, qr/missing index nostr_kind/, 'still verifies schema objects');
+};
+
+subtest 'reject row counts returned as result sets' => sub {
+    my $db = connect_db(':memory:');
+    $db->do('PRAGMA count_changes = ON');
+    plan skip_all => 'SQLite omits count_changes' unless $db->selectrow_array('PRAGMA count_changes');
+    eval { $class->new(dbh => $db) };
+    like($@, qr/count_changes/, 'reject incompatible setting at construction');
+    is($db->selectrow_array('PRAGMA count_changes'), 1, 'caller setting untouched');
+};
 done_testing;

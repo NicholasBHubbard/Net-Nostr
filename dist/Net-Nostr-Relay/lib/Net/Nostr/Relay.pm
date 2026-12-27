@@ -961,7 +961,7 @@ sub _auth_may_help {
 
 sub _unlimited_filter {
     my ($filter) = @_;
-    my $hash = $filter->to_hash;
+    my $hash = $filter->_copy_args;
     delete $hash->{limit};
     return Net::Nostr::Filter->new(%$hash);
 }
@@ -1835,13 +1835,16 @@ return value is ignored. The example collects the selected events. Process
 them directly in the callback to avoid retaining them.
 
 The relay checks access and expiration again at delivery. Events that
-expire or become private during an earlier callback are skipped.
+expire or become private during an earlier callback are skipped. If a
+store cannot establish current access and throws, delivery stops.
 Materialized queries do not refill slots already counted toward a limit.
 Avoid modifying the store from a callback, as a backend may invalidate
 its open cursors.
 
 Expired and unauthorized events are skipped before applying each filter's
-limit. The caller supplies the effective limits. The relay does not apply
+limit. Removing a limit for an authorized scan preserves decimal time
+bounds even when they exceed the native integer range.
+The caller supplies the effective limits. The relay does not apply
 C<default_limit> or rewrite the filters here. With C<eose_hints> enabled
 the normal boundary tie rules apply. Set C<ignore_limits> to 1 for a
 complete authorized scan. The default is 0. Invalid options croak before
