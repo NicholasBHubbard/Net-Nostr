@@ -11,7 +11,7 @@ my %runtime_requires = (
     'CryptX'                      => 0,
     'Crypt::PK::ECC::Schnorr'     => 0,
     'JSON'                        => 0,
-    'Net::Nostr::Core'            => '1.003000',
+    'Net::Nostr::Core'            => '1.003001',
 );
 
 my %test_requires = (

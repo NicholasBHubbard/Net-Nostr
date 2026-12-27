@@ -27,6 +27,19 @@ my @expected_modules = qw(
 );
 my @expected_tests = qw(t/*.t t/nip/*.t);
 
+subtest 'runtime rejects incompatible Core before querying' => sub {
+    open my $child, '-|', $^X, '-Ilib', '-e', q{
+        $INC{'Net/Nostr/Core.pm'} = 'older Core';
+        $Net::Nostr::Core::VERSION = '1.003000';
+        eval { require Net::Nostr::RelayStore };
+        print $@;
+    } or die "start perl: $!";
+    my $error = do { local $/; <$child> };
+    close $child or die "perl failed: $?";
+    like($error, qr/Net::Nostr::Core version 1\.003001 required/,
+        'version error at load time');
+};
+
 subtest 'distribution layout' => sub {
     ok(-e 'Makefile.PL', "$dist has Makefile.PL");
     ok(!-e 'cpanfile', "$dist does not have cpanfile");
@@ -277,7 +290,8 @@ sub _check_component_requirements {
         ok(exists $requires->{$module}, "$module is required");
         ok(!$requirements->accepts_module($module, '1.001002'), "$module rejects July components");
         ok(!$requirements->accepts_module($module, '1.002999'), "$module rejects versions below 1.003000");
-        ok($requirements->accepts_module($module, '1.003000'), "$module accepts the new release");
+        ok(!$requirements->accepts_module($module, '1.003000'), "$module rejects Core without filter fixes");
+        ok($requirements->accepts_module($module, '1.003001'), "$module accepts Core with filter fixes");
         ok($requirements->accepts_module($module, '1.004000'), "$module permits later compatible releases");
     }
 }

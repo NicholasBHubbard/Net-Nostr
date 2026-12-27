@@ -46,6 +46,10 @@ subtest 'distribution version is self-consistent' => sub {
     $released_changes =~ s/\AUnreleased\b.*?(?=^\S)//ms;
     my ($top) = $released_changes =~ /\A(\S+)\s+\d{4}-\d{2}-\d{2}/;
     ok(defined $top, "$dist Changes has a dated release entry after any Unreleased section") or return;
+    if (my ($pending) = $changes =~ /\AUnreleased \((\d+\.\d+)\)\n/) {
+        cmp_ok($pending, '>', $top, 'pending version follows the last release');
+        $top = $pending;
+    }
     is($version, $top, "$dist \$VERSION ($version) matches its latest Changes entry ($top)");
 
     like($version, qr/\A1\./, "$dist keeps its 1.x version line");
