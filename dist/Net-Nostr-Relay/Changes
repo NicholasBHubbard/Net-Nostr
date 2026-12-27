@@ -1,4 +1,7 @@
-Unreleased
+Unreleased (1.004000)
+
+  - Document Net::Nostr::RelayStore::SQLite as an optional persistent
+    store. Only that distribution requires DBI and DBD::SQLite.
 
   - Require Net::Nostr::Core 1.003001 for flag tags and consistent
     matching of decimal kind strings across query and cursor paths.

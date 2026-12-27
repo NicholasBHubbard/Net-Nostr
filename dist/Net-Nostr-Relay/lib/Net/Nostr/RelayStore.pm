@@ -760,6 +760,10 @@ Removes all events and resets all indexes.
 
 =head1 PLUGGABLE BACKENDS
 
+For persistent storage install L<Net::Nostr::RelayStore::SQLite> separately,
+call its C<deploy_schema> method and pass the store to L<Net::Nostr::Relay>.
+The default memory store requires no database driver.
+
 Third-party storage backends should implement the same public method interface:
 C<store>, C<get_by_id>, C<find_replaceable>, C<find_addressable>,
 C<delete_by_id>, C<delete_matching>, C<query>, C<count>, C<all_events>,

@@ -2,7 +2,7 @@ package Net::Nostr::Relay;
 
 use strictures 2;
 
-our $VERSION = '1.003000';
+our $VERSION = '1.004000';
 
 use Net::Nostr::_ConstructorArgs ();
 

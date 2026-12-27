@@ -2,11 +2,12 @@
 
 A [Nostr](https://nostr.org/) library for Perl.
 
-This repository contains four Perl distributions:
+This repository contains five Perl distributions:
 
 - [Net::Nostr::Core](https://metacpan.org/pod/Net::Nostr::Core): core Nostr protocol tooling such as events, keys, filters, messages, encryption helpers, and NIP-specific builders.
 - [Net::Nostr::Client](https://metacpan.org/pod/Net::Nostr::Client): a WebSocket client implementation.
 - [Net::Nostr::Relay](https://metacpan.org/pod/Net::Nostr::Relay): a Nostr relay implementation.
+- [Net::Nostr::RelayStore::SQLite](dist/Net-Nostr-RelayStore-SQLite/lib/Net/Nostr/RelayStore/SQLite.pm) provides optional persistent relay storage with DBI and DBD::SQLite.
 - [Net::Nostr](https://metacpan.org/pod/Net::Nostr): compatibility shim that installs Core, Client, and Relay.
 
 ## Documentation

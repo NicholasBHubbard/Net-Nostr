@@ -1,0 +1,5 @@
+Unreleased (0.001000)
+
+  - Add an optional SQLite relay store with explicit schema deployment,
+    application SQL on a shared DBI handle, atomic writes, ordered query
+    cursors and local scans of retained history.
