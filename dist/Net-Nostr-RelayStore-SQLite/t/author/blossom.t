@@ -1,7 +1,7 @@
 use strictures 2;
 use Test::More;
 use Digest::SHA qw(sha256_hex);
-use lib 't/lib';
+use lib 'lib', 't/lib';
 use TestFixtures qw(connect_db store_for event);
 
 # Optional downstream check. Blossom is never an installation prerequisite.
