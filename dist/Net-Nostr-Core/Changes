@@ -1,5 +1,8 @@
 Unreleased (1.003001)
 
+  - Preserve large decimal time bounds and limits in local filter copies.
+    JSON export continues to use native numeric scalars.
+
   - Normalize decimal kind strings in filters so leading zeros do not
     change matches after serialization or during indexed queries.
 

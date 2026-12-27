@@ -135,6 +135,23 @@ jobs:
               or die "Relay: author checks failed\n";
           system($Config{make}, 'install') == 0 or die "Relay: install failed\n";
 
+      - name: Build and test optional SQLite relay store
+        run: |
+          use strict;
+          use warnings;
+          use Config qw(%Config);
+          system($^X, '-S', 'cpanm', '--local-lib', 'local', '--installdeps', './dist/Net-Nostr-RelayStore-SQLite') == 0
+              or die "Installing SQLite dependencies failed\n";
+          chdir 'dist/Net-Nostr-RelayStore-SQLite' or die "chdir SQLite: $!\n";
+          system($^X, 'Makefile.PL', "INSTALL_BASE=$ENV{GITHUB_WORKSPACE}/local") == 0
+              or die "Configuring SQLite failed\n";
+          for my $target (qw(all test)) {
+              system($Config{make}, $target) == 0 or die "SQLite: $target failed\n";
+          }
+          system($^X, '-S', 'prove', '-v', glob('t/author/*.t')) == 0
+              or die "SQLite: author checks failed\n";
+          system($Config{make}, 'install') == 0 or die "SQLite: install failed\n";
+
       - name: Build and test shim
         run: |
           use strict;

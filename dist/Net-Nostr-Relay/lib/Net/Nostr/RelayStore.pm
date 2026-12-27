@@ -330,25 +330,26 @@ sub history_cursor {
     croak 'history_cursor requires one Net::Nostr::Filter'
         unless @_ == 2 && blessed($filter) && $filter->isa('Net::Nostr::Filter');
     $self->_check_history_read;
-    my $selection = Net::Nostr::Filter->new($filter->to_hash);
-    my $remaining = $selection->limit;
+    my $selection = Net::Nostr::Filter->new($filter->_copy_args);
+    my $limit = $selection->limit;
+    my $emitted = 0;
     my $generation = $self->{_generation};
     my $i = 0;
 
     # Walk the existing sorted index. A splice during iteration would
     # otherwise silently repeat or skip events.
     return sub {
-        return if defined $remaining && !$remaining;
+        return if defined $limit && $emitted >= $limit;
         $self->_check_history_read;
         croak 'store changed during history scan' if $self->{_generation} != $generation;
         my $rows = $self->{_ordered};
         while ($i < @$rows) {
             my $event = $rows->[$i++];
             next unless $selection->matches($event);
-            $remaining-- if defined $remaining;
+            $emitted++;
             return $event;
         }
-        $remaining = 0;
+        $limit = 0;
         return;
     };
 }
@@ -713,10 +714,12 @@ to relay access rules.
 
 Requires exactly one L<Net::Nostr::Filter> object, otherwise croaks. The
 cursor captures the filter at open, matches the same fields as L</query>
-and applies its limit, including zero. Results are ordered by descending
-C<created_at> and ascending C<id>. Call the returned code reference with
-no arguments in scalar context for each event. Exhaustion returns C<undef>
-on every subsequent call. Errors throw. Drop the reference to stop early.
+and applies its limit, including zero. Copying the filter preserves decimal
+bounds and limits beyond the native integer range. Results are ordered
+by descending C<created_at> and ascending C<id>. Call the returned code
+reference with no arguments in scalar context for each event. Exhaustion
+returns C<undef> on every subsequent call. Errors throw. Drop the
+reference to stop early.
 
 The memory store walks its ordered index without copying a result set.
 A selective filter can still examine every retained event. A successful
@@ -759,6 +762,10 @@ Returns the configured maximum event capacity, or C<undef> if unlimited.
 Removes all events and resets all indexes.
 
 =head1 PLUGGABLE BACKENDS
+
+For persistent storage install L<Net::Nostr::RelayStore::SQLite> separately,
+call its C<deploy_schema> method and pass the store to L<Net::Nostr::Relay>.
+The default memory store requires no database driver.
 
 Third-party storage backends should implement the same public method interface:
 C<store>, C<get_by_id>, C<find_replaceable>, C<find_addressable>,

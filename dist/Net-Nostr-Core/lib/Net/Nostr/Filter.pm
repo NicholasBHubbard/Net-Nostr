@@ -182,7 +182,9 @@ sub parse_search_extensions {
     return { terms => \@terms, extensions => \%extensions };
 }
 
-sub to_hash {
+# Local copies must survive another constructor pass. Numeric wire
+# conversion can turn large decimal strings into scientific notation.
+sub _copy_args {
     my ($self) = @_;
     my %h;
 
@@ -192,7 +194,9 @@ sub to_hash {
     }
     for my $f (@SCALAR_FIELDS) {
         my $val = $self->$f;
-        $h{$f} = $f eq 'search' ? $val : 0 + $val if defined $val;
+        next unless defined $val;
+        $val =~ s/\A0+(?=[0-9])// unless $f eq 'search';
+        $h{$f} = $val;
     }
 
     if ($self->_tag_filters) {
@@ -202,6 +206,15 @@ sub to_hash {
     }
 
     return \%h;
+}
+
+sub to_hash {
+    my ($self) = @_;
+    my $h = $self->_copy_args;
+    for my $field (qw(since until limit)) {
+        $h->{$field} = 0 + $h->{$field} if exists $h->{$field};
+    }
+    return $h;
 }
 
 1;
@@ -340,6 +353,8 @@ tag name was not specified.
 Returns a hashref suitable for JSON encoding in a REQ message. Only
 includes fields that were set. C<kinds>, C<since>, C<until>, and C<limit>
 are exported as numeric scalars so JSON encoders preserve their wire types.
+Conversion to a native number can round very large decimal values. Local
+relay cursors copy the filter without this wire conversion.
 
 =head2 ids
 
