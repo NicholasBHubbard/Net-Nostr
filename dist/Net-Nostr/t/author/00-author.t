@@ -25,7 +25,7 @@ my $dist        = 'Net-Nostr';
 my $main_module = 'lib/Net/Nostr.pm';
 my @expected_modules = qw(lib/Net/Nostr.pm);
 my @expected_tests   = qw(t/*.t t/nip/*.t);
-my @all_dists        = qw(Net-Nostr-Core Net-Nostr-Client Net-Nostr-Relay Net-Nostr-RelayStore-SQLite Net-Nostr);
+my @all_dists        = qw(Net-Nostr-Core Net-Nostr-Client Net-Nostr-Relay Net-Nostr-RelayStore-SQLite Net-Nostr-RelayStore-Postgres Net-Nostr);
 
 subtest 'author tests are distribution-owned' => sub {
     skip_all 'monorepo author layout checks require repository root'

@@ -1086,17 +1086,32 @@ sub _each_visible {
     return $self->_each_materialized($conn_id, $filters, $ignore_limits, $emit, $hints)
         unless $store->can('query_cursor');
 
-    my (@heap, %matching);
+    my (@heap, %matching, @streams);
+    my $combined = @$filters > 1 && $store->can('_matching_cursor');
     for my $filter (@$filters) {
         my $limit = $ignore_limits ? undef : $filter->limit;
         next if !$hints && defined($limit) && !$limit;
-        my $next = $store->query_cursor(_unlimited_filter($filter));
-        _advance_cursor(\@heap, \%matching, { next => $next, limit => $limit, n => 0 });
+        my $unlimited = _unlimited_filter($filter);
+        if ($combined) {
+            push @streams, { filter => $unlimited, limit => $limit, n => 0 };
+        } else {
+            my $next = $store->query_cursor($unlimited);
+            _advance_cursor(\@heap, \%matching, { next => $next, limit => $limit, n => 0 });
+        }
     }
+    # PostgreSQL can stream all matching filters from a single snapshot.
+    # Either source supplies one event and the streams that share it.
+    my $next = @streams ? $store->_matching_cursor(\@streams) : undef;
     my $more = 0;
-    while (@heap) {
-        my $event = _pop_event(\@heap);
-        my $streams = delete $matching{$event->id};
+    while ($next || @heap) {
+        my ($event, $streams);
+        if ($next) {
+            ($event, $streams) = $next->();
+            last unless $event;
+        } else {
+            $event = _pop_event(\@heap);
+            $streams = delete $matching{$event->id};
+        }
         if (!$event->is_expired && $self->_can_read($conn_id, $event)) {
             my $selected = 0;
             for my $stream (@$streams) {
@@ -1104,7 +1119,7 @@ sub _each_visible {
                     $selected = 1;
                 }
                 else {
-                    $stream->{done} = 1;
+                    $stream->{omitted} = 1;
                 }
             }
             if ($selected) { $emit->($event) }
@@ -1112,9 +1127,12 @@ sub _each_visible {
         }
         # A full stream may still reveal an omission until we know "more".
         for my $stream (@$streams) {
-            next if $more && $stream->{done};
-            next if !$hints && defined($stream->{limit}) && $stream->{n} >= $stream->{limit};
-            _advance_cursor(\@heap, \%matching, $stream);
+            if (($more && $stream->{omitted})
+                || (!$hints && defined($stream->{limit}) && $stream->{n} >= $stream->{limit})) {
+                $stream->{done} = 1;
+                next;
+            }
+            _advance_cursor(\@heap, \%matching, $stream) unless $next;
         }
     }
     return $more;
@@ -1583,6 +1601,10 @@ L<Net::Nostr::Event> or C<undef> at exhaustion (a bare C<return> works).
 Yield the same events in the same order as C<query>, each ID once per
 cursor.
 
+The optional L<Net::Nostr::RelayStore::Postgres> backend uses one ordered
+cursor for all filters in a stored C<REQ> or C<COUNT>. The relay still
+checks access before charging limits to each matching filter.
+
 The relay can interleave multiple cursors on the same store. With C<groups>
 enabled, it can also call C<find_addressable> to check access while cursors
 are open. NIP-29 timeline checks can open a cursor inside a publication
@@ -1850,8 +1872,12 @@ the normal boundary tie rules apply. Set C<ignore_limits> to 1 for a
 complete authorized scan. The default is 0. Invalid options croak before
 iteration.
 
-This method uses C<query_cursor> when available and otherwise materializes
-queries. It does not register subscriptions, send wire messages or invoke
+This method uses streaming cursors when available and otherwise materializes
+queries. With L<Net::Nostr::RelayStore::Postgres>, all filters in one call
+share a candidate snapshot. Outside a write transaction, group access
+checks still see newly committed changes during delivery.
+
+This method does not register subscriptions, send wire messages or invoke
 application service policies. The caller handles those steps. A storage,
 authorization or callback exception propagates even after partial delivery.
 Do not expose backend diagnostics to remote clients.

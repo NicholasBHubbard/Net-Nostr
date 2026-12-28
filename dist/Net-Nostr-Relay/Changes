@@ -1,10 +1,14 @@
 Unreleased (1.004000)
 
+  - Use one PostgreSQL candidate snapshot for multi-filter each_visible,
+    REQ and COUNT reads, including during concurrent replacements.
+
   - Preserve large decimal bounds in authorized reads and large limits
     in retained history scans.
 
-  - Document Net::Nostr::RelayStore::SQLite as an optional persistent
-    store. Only that distribution requires DBI and DBD::SQLite.
+  - Document Net::Nostr::RelayStore::SQLite and Net::Nostr::RelayStore::Postgres
+    as optional persistent stores. Only those distributions require DBI
+    and their respective database drivers.
 
   - Require Net::Nostr::Core 1.003001 for flag tags and consistent
     matching of decimal kind strings across query and cursor paths.

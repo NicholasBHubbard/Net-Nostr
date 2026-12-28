@@ -510,6 +510,35 @@ sub _is_newer {
     return 0;
 }
 
+# Merge one head per filter. Each cursor spends its own limit before
+# deduplication. COUNT needs neither a result array nor a seen-ID set.
+sub _merge_cursors {
+    my ($results, @cursors) = @_;
+    my @streams;
+    for my $next (@cursors) {
+        my $head = $next->();
+        push @streams, [$head, $next] if $head;
+    }
+    my $n = 0;
+    while (@streams) {
+        my $first = $streams[0][0];
+        for my $stream (@streams) {
+            my $event = $stream->[0];
+            $first = $event if $event->created_at > $first->created_at
+                || ($event->created_at == $first->created_at && $event->id lt $first->id);
+        }
+        push @$results, $first if $results;
+        $n++;
+        for my $i (reverse 0..$#streams) {
+            my $stream = $streams[$i];
+            next unless $stream->[0]->id eq $first->id;
+            $stream->[0] = $stream->[1]->();
+            splice @streams, $i, 1 unless $stream->[0];
+        }
+    }
+    return $n;
+}
+
 sub _sort_events {
     my ($self, $events) = @_;
     return [sort {
@@ -763,9 +792,10 @@ Removes all events and resets all indexes.
 
 =head1 PLUGGABLE BACKENDS
 
-For persistent storage install L<Net::Nostr::RelayStore::SQLite> separately,
-call its C<deploy_schema> method and pass the store to L<Net::Nostr::Relay>.
-The default memory store requires no database driver.
+For persistent storage install L<Net::Nostr::RelayStore::SQLite> or
+L<Net::Nostr::RelayStore::Postgres> separately. Call its C<deploy_schema>
+method and pass the store to L<Net::Nostr::Relay>. The default memory
+store requires no database driver.
 
 Third-party storage backends should implement the same public method interface:
 C<store>, C<get_by_id>, C<find_replaceable>, C<find_addressable>,

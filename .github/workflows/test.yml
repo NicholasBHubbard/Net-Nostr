@@ -152,6 +152,46 @@ jobs:
               or die "SQLite: author checks failed\n";
           system($Config{make}, 'install') == 0 or die "SQLite: install failed\n";
 
+      - name: Start a private PostgreSQL test database
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            brew install postgresql@17
+            export PATH="$(brew --prefix postgresql@17)/bin:$PATH"
+          elif ! command -v pg_config || [[ ! -x "$(pg_config --bindir)/initdb" ]]; then
+            sudo apt-get update
+            sudo apt-get install -y postgresql libpq-dev
+          fi
+          pg_bin="$(pg_config --bindir)"
+          echo "$pg_bin" >> "$GITHUB_PATH"
+          socket="$(mktemp -d /tmp/nostr-pg.XXXXXXXX)"
+          "$pg_bin/initdb" -D "$socket/data" --locale=C -E UTF8 --auth-local=trust --auth-host=reject
+          "$pg_bin/pg_ctl" -D "$socket/data" -l "$socket/log" -o "-k $socket -h ''" -w start
+          echo "PGHOST=$socket" >> "$GITHUB_ENV"
+          echo "NOSTR_TEST_PG_DSN=dbi:Pg:dbname=postgres" >> "$GITHUB_ENV"
+
+      - name: Build and test optional Postgres relay store
+        run: |
+          use strict;
+          use warnings;
+          use Config qw(%Config);
+          system($^X, '-S', 'cpanm', '--local-lib', 'local', '--installdeps', './dist/Net-Nostr-RelayStore-Postgres') == 0
+              or die "Installing Postgres dependencies failed\n";
+          chdir 'dist/Net-Nostr-RelayStore-Postgres' or die "chdir Postgres: $!\n";
+          system($^X, 'Makefile.PL', "INSTALL_BASE=$ENV{GITHUB_WORKSPACE}/local") == 0
+              or die "Configuring Postgres failed\n";
+          for my $target (qw(all test)) {
+              system($Config{make}, $target) == 0 or die "Postgres: $target failed\n";
+          }
+          system($^X, '-S', 'prove', '-v', glob('t/author/*.t')) == 0
+              or die "Postgres: author checks failed\n";
+          system($Config{make}, 'install') == 0 or die "Postgres: install failed\n";
+
+      - name: Stop the PostgreSQL test database
+        if: always() && env.NOSTR_TEST_PG_DSN != ''
+        shell: bash
+        run: pg_ctl -D "$PGHOST/data" -m fast -w stop
+
       - name: Build and test shim
         run: |
           use strict;
