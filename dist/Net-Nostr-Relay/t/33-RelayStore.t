@@ -1,6 +1,7 @@
 #!/usr/bin/perl
 
 use strictures 2;
+use Scalar::Util qw(dualvar);
 
 use Test2::V0 -no_srand => 1;
 
@@ -102,6 +103,9 @@ subtest 'find_replaceable' => sub {
     ok defined $found, 'found replaceable event';
     is $found->id, $e->id, 'correct event';
 
+    is $store->find_replaceable($PK1, '000'), $e, 'padded zero identifies kind 0';
+    is $store->find_replaceable($PK1, '0.0'), undef, 'no fractional kind coercion';
+    is $store->find_replaceable($PK1, dualvar(0, '3')), undef, 'inconsistent kind cannot match zero';
     is $store->find_replaceable($PK2, 0), undef, 'different pubkey not found';
     is $store->find_replaceable($PK1, 3), undef, 'different kind not found';
 };
@@ -120,6 +124,8 @@ subtest 'find_addressable' => sub {
     ok defined $found, 'found addressable event';
     is $found->id, $e->id, 'correct event';
 
+    is $store->find_addressable($PK1, '030023', 'my-article'), $e, 'decimal kind lookup';
+    is $store->find_addressable($PK1, '30023x', 'my-article'), undef, 'no partial numeric match';
     is $store->find_addressable($PK1, 30023, 'other'), undef, 'different d_tag not found';
     is $store->find_addressable($PK2, 30023, 'my-article'), undef, 'different pubkey not found';
 };
