@@ -1,5 +1,8 @@
 Unreleased (1.004000)
 
+  - Use one PostgreSQL candidate snapshot for multi-filter each_visible,
+    REQ and COUNT reads, including during concurrent replacements.
+
   - Preserve large decimal bounds in authorized reads and large limits
     in retained history scans.
 

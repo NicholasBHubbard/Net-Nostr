@@ -65,4 +65,83 @@ for my $kind (0, 30023) {
         };
     }
 }
+
+my ($old, $new) = map { event($_, kind => 0) } (10, 20);
+for my $operation (qw(query count each_visible REQ COUNT)) {
+    for my $reverse (0, 1) {
+        subtest "$operation during replacement, new ID first = $reverse" => sub {
+            $b->clear;
+            $b->store($old);
+            my @filters = map { Net::Nostr::Filter->new(ids => [$_->id]) }
+                ($reverse ? ($new, $old) : ($old, $new));
+            my $relay = Net::Nostr::Relay->new(store => $a);
+            $relay->_stop_cleanup;
+            my $peer = bless [], 'Local::Peer';
+            $relay->_connections({ c => $peer });
+
+            # Commit on another connection just after the first DECLARE,
+            # including when that cursor will yield no rows.
+            my $open = $a->can('_open_cursor');
+            my $opened = 0;
+            no warnings 'redefine';
+            local *Net::Nostr::RelayStore::Postgres::_open_cursor = sub {
+                my $cursor = $open->(@_);
+                if ($_[0] == $a && !$opened++) {
+                    $b->with_transaction(sub {
+                        $b->delete_by_id($old->id);
+                        $b->store($new);
+                    });
+                }
+                return $cursor;
+            };
+
+            if ($operation eq 'query') {
+                is_deeply([map { $_->id } @{$a->query(\@filters)}], [$old->id], 'one snapshot');
+            } elsif ($operation eq 'count') {
+                is($a->count(\@filters), 1, 'exact count');
+            } elsif ($operation eq 'each_visible') {
+                my @seen;
+                is($relay->each_visible(filters => \@filters, emit => sub { push @seen, $_[0]->id }),
+                    1, 'exact visible count');
+                is_deeply(\@seen, [$old->id], 'one visible version');
+            } elsif ($operation eq 'REQ') {
+                $relay->_handle_req('c', 'sub', @filters);
+                is_deeply([map { $_->[2]{id} } grep { $_->[0] eq 'EVENT' } @$peer],
+                    [$old->id], 'one version sent');
+                is($peer->[-1][0], 'EOSE', 'request completed');
+            } else {
+                $relay->_handle_count('c', 'sub', @filters);
+                is_deeply($peer, [['COUNT', 'sub', { count => 1 }]], 'exact wire count');
+            }
+            is($a->dbh->pg_ping, 1, 'read transaction released');
+            is($a->find_replaceable($new->pubkey, 0)->id, $new->id, 'next read sees replacement');
+        };
+    }
+}
+
+subtest 'overlapping limits and EOSE hints share a snapshot' => sub {
+    $b->clear;
+    my @notes = map { event($_, tags => [['t', 'x']], content => "note $_") } (40, 30, 20);
+    $b->store($_) for @notes;
+    my $relay = Net::Nostr::Relay->new(store => $a, eose_hints => 1);
+    $relay->_stop_cleanup;
+    my $peer = bless [], 'Local::Peer';
+    $relay->_connections({ c => $peer });
+    my $open = $a->can('_open_cursor');
+    my $opened = 0;
+    no warnings 'redefine';
+    local *Net::Nostr::RelayStore::Postgres::_open_cursor = sub {
+        my $cursor = $open->(@_);
+        $b->clear if $_[0] == $a && !$opened++;
+        return $cursor;
+    };
+    $relay->_handle_req('c', 'sub',
+        Net::Nostr::Filter->new('#t' => ['x'], limit => 1),
+        Net::Nostr::Filter->new(search => 'note', limit => 2));
+    is_deeply([map { $_->[2]{id} } grep { $_->[0] eq 'EVENT' } @$peer],
+        [map { $_->id } @notes[0,1]], 'each filter spends its own limit before deduplication');
+    is_deeply($peer->[-1], ['EOSE', 'sub', ['auth', 'more']], 'third match omitted in original snapshot');
+    is($a->event_count, 0, 'next statement sees committed clear');
+};
+
 done_testing;

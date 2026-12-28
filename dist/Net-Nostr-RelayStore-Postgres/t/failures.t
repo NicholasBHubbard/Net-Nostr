@@ -83,4 +83,30 @@ for my $delete (sub { $store->delete_by_id($event->id) },
     like($@, qr/delet|clear/i, 'reject suppressed deletion');
     is($reader->event_count, 1, 'event remains');
 }
+
+$dbh->do('DROP TRIGGER suppress ON nostr_events');
+my ($first, $last) = map { event($_, kind => 30023, tags => [['d','x'], ['t','two']]) } (3, 4);
+my $address = '30023:' . $last->pubkey . ':x';
+for my $case (
+    ['delete_by_id', sub { $store->delete_by_id($last->id) }],
+    ['IDs', sub { $store->delete_matching($last->pubkey, [$first->id, $last->id], [], 0) }],
+    ['coordinate', sub { $store->delete_matching($last->pubkey, [], [$address], 4) }],
+    ['clear', sub { $store->clear }],
+) {
+    subtest "suppressed tag cascade in $case->[0]" => sub {
+        $dbh->do('TRUNCATE nostr_events, nostr_tags');
+        $store->store($_) for ($first, $last);
+        $dbh->do(q{CREATE TRIGGER suppress BEFORE DELETE ON nostr_tags
+                   FOR EACH ROW WHEN (OLD.created_at = 4) EXECUTE FUNCTION suppress()});
+        eval { $case->[1]->() };
+        like($@, qr/tag.*delet/i, 'tag cleanup failure reported');
+        is($reader->event_count, 2, 'all event deletions rolled back');
+        is($reader->dbh->selectrow_array('SELECT count(*) FROM nostr_tags'), 4, 'all tags restored');
+        is($dbh->pg_ping, 1, 'connection idle');
+        $dbh->do('DROP TRIGGER suppress ON nostr_tags');
+        $case->[1]->();
+        ok(eval { $store->store($last) }, 'retry cleans up tags and allows reinsertion');
+    };
+}
+
 done_testing;

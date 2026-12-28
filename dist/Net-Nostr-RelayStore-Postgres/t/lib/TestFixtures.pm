@@ -7,7 +7,7 @@ use Test::More;
 use Net::Nostr::Key;
 use Net::Nostr::Event;
 
-our @EXPORT_OK = qw(connect_db store_for event test_schema);
+our @EXPORT_OK = qw(connect_db store_for event test_schema unicode_schema);
 my @schemas;
 
 sub test_schema {
@@ -18,6 +18,15 @@ sub test_schema {
     $dbh->do("CREATE SCHEMA $schema");
     push @schemas, $schema;
     return $schema;
+}
+
+sub unicode_schema {
+    my $db = connect_db(pg_enable_utf8 => 1);
+    my $schema = $db->quote_identifier(test_schema() . "_t\x{fc}st_" . scalar @schemas);
+    $db->do("CREATE SCHEMA $schema");
+    push @schemas, $schema;
+    $db->do("SET search_path TO $schema");
+    return $db;
 }
 
 sub _connect {

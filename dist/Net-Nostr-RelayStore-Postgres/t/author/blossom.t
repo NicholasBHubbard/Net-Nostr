@@ -2,7 +2,7 @@ use strictures 2;
 use Test::More;
 use Digest::SHA qw(sha256_hex);
 use lib 'lib', 't/lib';
-use TestFixtures qw(test_schema connect_db store_for event);
+use TestFixtures qw(test_schema connect_db store_for event unicode_schema);
 test_schema();
 eval { require Net::Blossom::Server::Backend::Postgres; require Net::Blossom::Server; 1 }
     or do {
@@ -31,4 +31,28 @@ $events->store($note);
 $storage->delete_blob($hash);
 is($events->event_count, 1, 'blob deletion preserves event');
 ok($db->{AutoCommit} && $db->pg_ping == 1, 'neither backend leaves a transaction open');
+
+for my $nostr_first (0, 1) {
+    subtest "non-ASCII schema, Nostr first = $nostr_first" => sub {
+        my $db = unicode_schema();
+        my $events;
+        if ($nostr_first) {
+            $events = store_for($db);
+            $events->store($note);
+        }
+        my $storage = Net::Blossom::Server::Backend::Postgres->new(
+            dbh => $db, base_url => 'https://cdn.example.test/files',
+        );
+        $storage->deploy_schema;
+        my $mode = $db->{pg_enable_utf8};
+        unless ($nostr_first) {
+            $events = store_for($db);
+            $events->store($note);
+        }
+        is(eval { $events->event_count }, 1, 'event visible after both deployments') or diag $@;
+        ok(eval { $events->clear }, 'writes still work') or diag $@;
+        is($db->{pg_enable_utf8}, $mode, 'Nostr preserves Blossom driver mode');
+        is($db->pg_ping, 1, 'connection idle');
+    };
+}
 done_testing;

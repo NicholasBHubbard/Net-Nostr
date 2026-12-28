@@ -1,7 +1,7 @@
 use strictures 2;
 use Test::More;
 use lib 't/lib';
-use TestFixtures qw(test_schema connect_db event store_for);
+use TestFixtures qw(test_schema connect_db event store_for unicode_schema);
 use Net::Nostr::RelayStore::Postgres;
 my $class = 'Net::Nostr::RelayStore::Postgres';
 for my $args ( {}, {bogus=>1}, {dbh=>undef}, {dbh=>bless({}, 'Fake')},
@@ -13,6 +13,34 @@ for my $args ( {}, {bogus=>1}, {dbh=>undef}, {dbh=>bless({}, 'Fake')},
 
 SKIP: {
     skip 'set NOSTR_TEST_PG_DSN for live tests', 1 unless $ENV{NOSTR_TEST_PG_DSN};
+    subtest 'question mark placeholders required' => sub {
+        my $db = connect_db(pg_placeholder_dollaronly => 1);
+        eval { $class->new(dbh => $db) };
+        like($@, qr/pg_placeholder_dollaronly/, 'reject incompatible handle at construction');
+        ok($db->{pg_placeholder_dollaronly}, 'caller setting unchanged');
+        $db->{pg_placeholder_dollaronly} = 0;
+        my $store = $class->new(dbh => $db);
+        $db->{pg_placeholder_dollaronly} = 1;
+        eval { $store->deploy_schema };
+        like($@, qr/pg_placeholder_dollaronly/, 'check again before deployment');
+        is($db->pg_ping, 1, 'no transaction left open');
+    };
+    for my $initial (0, 1) {
+        subtest "schema pinned across pg_enable_utf8 changes from $initial" => sub {
+            my $db = unicode_schema();
+            $db->{pg_enable_utf8} = $initial;
+            my $s = store_for($db);
+            my $note = event(123);
+            $s->store($note);
+            $db->do('SET search_path TO pg_catalog');
+            $db->{pg_enable_utf8} = 1 - $initial;
+            is(eval { $s->event_count }, 1, 'reads original schema') or diag $@;
+            ok(eval { $s->deploy_schema }, 'schema checks use original identifiers') or diag $@;
+            is(eval { $s->get_by_id($note->id)->id }, $note->id, 'bound lookup succeeds') or diag $@;
+            is($db->{pg_enable_utf8}, 1 - $initial, 'driver setting unchanged');
+            is($db->selectrow_array('SHOW search_path'), 'pg_catalog', 'search path unchanged');
+        };
+    }
     subtest 'borrowed connection and schema' => sub {
         my $schema = test_schema();
         my $db = connect_db(FetchHashKeyName => 'NAME_uc', pg_bool_tf => 1);
@@ -43,6 +71,12 @@ SKIP: {
         $db->do('SET search_path TO pg_catalog');
         ok($s->deploy_schema, 'deploy to original schema');
         ok($s->deploy_schema, 'idempotent');
+        $db->{pg_placeholder_dollaronly} = 1;
+        my $calls = 0;
+        eval { $s->with_transaction(sub { $calls++ }) };
+        like($@, qr/pg_placeholder_dollaronly/, 'reject changed mode before starting work');
+        is($calls, 0, 'callback never entered');
+        $db->{pg_placeholder_dollaronly} = 0;
         for my $bad (sub { $s->store({}) }, sub { $s->with_transaction(0) },
                      sub { $s->query(1) }, sub { $s->query([Net::Nostr::Filter->new, {}]) },
                      sub { $s->count([undef]) }, sub { $s->history_cursor({}) },

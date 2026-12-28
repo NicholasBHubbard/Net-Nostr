@@ -11,17 +11,18 @@ use Net::Nostr::Core 1.003001 ();
 use Net::Nostr::_ConstructorArgs ();
 use Net::Nostr::Event;
 use Net::Nostr::Filter;
-use Net::Nostr::RelayStore ();
 use subs qw(dbh);
 use Class::Tiny qw(dbh);
 
 our $VERSION = '0.001000';
 
 sub _check_handle {
-    my ($db, $in_tx) = @_;
+    my ($self, $in_tx) = @_;
+    my $db = $self->{dbh};
     croak 'dbh must be an active PostgreSQL connection' unless $db->{Active};
     croak 'dbh requires RaiseError and no error handlers'
         unless $db->{RaiseError} && !$db->{HandleError} && !$db->{HandleSetErr};
+    croak 'dbh requires pg_placeholder_dollaronly disabled' if $db->{pg_placeholder_dollaronly};
     if ($in_tx) {
         my $status = $db->pg_ping;
         croak 'aborted PostgreSQL transaction' if $status == 4;
@@ -31,7 +32,24 @@ sub _check_handle {
         croak 'dbh must be idle with AutoCommit enabled'
             unless $db->{AutoCommit} && $db->pg_ping == 1;
     }
+    # Blossom can switch this handle to byte strings between operations.
+    # Ask the driver for the pinned name in its new mode. Neither the
+    # caller's settings nor the current search path need to change.
+    if (defined $self->{utf8_mode} && $self->{utf8_mode} != $db->{pg_enable_utf8}) {
+        my $schema = $db->selectrow_array(q{
+            SELECT convert_from(decode(?, 'hex'), getdatabaseencoding())
+        }, undef, $self->{schema_hex});
+        $self->_cache_tables($schema);
+    }
     return $db;
+}
+
+sub _cache_tables {
+    my ($self, $schema) = @_;
+    my $db = $self->{dbh};
+    $self->{namespace} = $schema;
+    $self->{$_} = $db->quote_identifier($schema, "nostr_$_") for qw(schema events tags);
+    $self->{utf8_mode} = $db->{pg_enable_utf8};
 }
 
 sub new {
@@ -54,11 +72,15 @@ sub new {
     croak 'supply either dbh or dsn with optional username and password' if keys %args;
     croak 'dbh must be a PostgreSQL DBI handle'
         unless blessed($db) && $db->isa('DBI::db') && $db->{Driver}{Name} eq 'Pg';
-    _check_handle($db);
-    my $schema = $db->selectrow_array('SELECT current_schema()');
+    my $self = bless {dbh => $db}, $class;
+    $self->_check_handle;
+    my ($schema, $hex) = $db->selectrow_array(q{
+        SELECT current_schema(), encode(convert_to(current_schema(), getdatabaseencoding()), 'hex')
+    });
     croak 'PostgreSQL connection has no current schema' unless defined $schema;
-    my %table = map { $_ => $db->quote_identifier($schema, "nostr_$_") } qw(schema events tags);
-    return bless {dbh => $db, namespace => $schema, %table}, $class;
+    $self->{schema_hex} = $hex;
+    $self->_cache_tables($schema);
+    return $self;
 }
 
 sub dbh {
@@ -69,7 +91,7 @@ sub dbh {
 sub _db {
     my ($self) = @_;
     croak 'call deploy_schema before using the store' unless $self->{ready};
-    return _check_handle($self->{dbh}, $self->{writing} || $self->{reading});
+    return $self->_check_handle($self->{writing} || $self->{reading});
 }
 
 sub with_transaction {
@@ -99,7 +121,7 @@ sub _transaction {
         elsif ($want)       { @result = $code->() }
         else                { $result = $code->() }
         die $self->{failed} if defined $self->{failed};
-        _check_handle($db, 1);
+        $self->_check_handle(1);
         $db->commit or die $db->errstr || 'commit failed';
         1;
     };
@@ -125,7 +147,7 @@ sub _write {
 
 sub deploy_schema {
     my ($self) = @_;
-    my $db = _check_handle($self->{dbh});
+    my $db = $self->_check_handle;
     my ($meta, $events, $tags) = @{$self}{qw(schema events tags)};
     $self->{ready} = 0;
     $self->_transaction(sub {
@@ -272,8 +294,8 @@ sub delete_by_id {
     my ($self, $id) = @_;
     return $self->_write(sub {
         my $event = $self->get_by_id($id) or return undef;
-        my $rows = $self->_db->do("DELETE FROM $self->{events} WHERE id = ?", undef, $id);
-        croak 'event deletion suppressed' unless $rows == 1;
+        my $delete = $self->_delete_set('id = ?');
+        croak 'event deletion suppressed' unless $delete->($id) == 1;
         return $event;
     });
 }
@@ -282,13 +304,19 @@ sub delete_by_id {
 # same predicate inside the write transaction to distinguish a skipped
 # deletion from an absent, foreign or already-deleted reference.
 sub _delete_set {
-    my ($dbh, $table, $predicate) = @_;
-    my $delete = $dbh->prepare("DELETE FROM $table WHERE $predicate");
+    my ($self, $predicate) = @_;
+    my $dbh = $self->_db;
+    my $table = $self->{events};
+    my $delete = $dbh->prepare("DELETE FROM $table WHERE $predicate RETURNING id");
     my $remains = $dbh->prepare("SELECT 1 FROM $table WHERE $predicate LIMIT 1");
+    # Check the actual cascades in a subsequent statement. A trigger on
+    # the tag table can skip a deletion even when the event was removed.
+    my $tags = $dbh->prepare("SELECT 1 FROM $self->{tags} WHERE event_id = ANY(?::text[]) LIMIT 1");
     return sub {
-        my $rows = $delete->execute(@_);
+        my $ids = $dbh->selectcol_arrayref($delete, undef, @_);
         croak 'event deletion suppressed' if $dbh->selectrow_array($remains, undef, @_);
-        return 0 + $rows;
+        croak 'tag deletion suppressed' if @$ids && $dbh->selectrow_array($tags, undef, $ids);
+        return scalar @$ids;
     };
 }
 
@@ -300,13 +328,12 @@ sub delete_matching {
         unless defined($before) && !ref($before) && $before =~ /\A[0-9]+\z/;
     croak 'delete_matching requires ID and address arrays'
         unless ref($ids) eq 'ARRAY' && ref($addresses) eq 'ARRAY';
-    my $dbh = $self->_db;
     return $self->_write(sub {
         my $count = 0;
-        my $by_id = _delete_set($dbh, $self->{events}, 'id = ? AND pubkey = ? AND kind <> 5');
+        my $by_id = $self->_delete_set('id = ? AND pubkey = ? AND kind <> 5');
         $count += $by_id->($_, $pk) for grep { _hex64($_) } @$ids;
         my $cutoff = _time($before) // '9223372036854775807';
-        my $by_address = _delete_set($dbh, $self->{events},
+        my $by_address = $self->_delete_set(
             'pubkey = ? AND kind = ? AND md5(d_tag) = md5(?) AND d_tag = ? AND created_at <= ?');
         for my $address (@$addresses) {
             next unless defined($address) && !ref($address) && $address =~ /\A(0|[1-9][0-9]{0,4}):\Q$pk\E:(.*)\z/s;
@@ -323,13 +350,14 @@ sub clear {
         my $dbh = $self->_db;
         $dbh->do("DELETE FROM $self->{events}");
         croak 'clear suppressed' if $dbh->selectrow_array("SELECT 1 FROM $self->{events} LIMIT 1");
+        croak 'tag deletion suppressed' if $dbh->selectrow_array("SELECT 1 FROM $self->{tags} LIMIT 1");
         return 1;
     });
 }
 
 # Filter::matches is authoritative. A very large list or many tag names
 # can exceed the protocol bind limit or make planning prohibitively costly.
-sub _scan_sql {
+sub _predicate {
     my ($self, $args) = @_;
     my (@where, @bind);
     for my $bound (qw(since until)) {
@@ -357,15 +385,32 @@ sub _scan_sql {
             push @bind, map { _token($name, $_) } @$values;
         }
     }
-    my $where = @where ? ' WHERE ' . join(' AND ', @where) : '';
-    return ("SELECT e.id, e.body FROM $self->{events} AS e$where ORDER BY e.created_at DESC, e.id", @bind);
+    return (join(' AND ', @where), @bind);
+}
+
+# One DECLARE gives the entire OR a single snapshot. If a branch has
+# no usable predicate, or the combined query exceeds the planning or
+# bind budget, scan in order and let the exact Perl filters decide.
+sub _scan_sql {
+    my ($self, @filters) = @_;
+    my $select = "SELECT e.id, e.body FROM $self->{events} AS e";
+    my $order = 'ORDER BY e.created_at DESC, e.id';
+    return "$select $order" if @filters > 32;
+    my (@branches, @bind);
+    for my $filter (@filters) {
+        my ($predicate, @values) = $self->_predicate($filter);
+        return "$select $order" if !length($predicate) || @bind + @values > 4096;
+        push @branches, "($predicate)";
+        push @bind, @values;
+    }
+    return ("$select WHERE " . join(' OR ', @branches) . " $order", @bind);
 }
 
 # A portal retains its own snapshot. READ COMMITTED gives separate access
 # checks a fresh snapshot, even when multiple portals share the handle.
 sub _open_cursor {
-    my ($self, $args) = @_;
-    my ($sql, @bind) = $self->_scan_sql($args);
+    my ($self, @filters) = @_;
+    my ($sql, @bind) = $self->_scan_sql(@filters);
     my $db = $self->{dbh};
     my $start = !$self->{reading} && !$self->{writing};
     if ($start) {
@@ -383,23 +428,21 @@ sub _open_cursor {
     return $cursor;
 }
 
-sub _cursor {
-    my ($self, $filter, $history, $unlimited) = @_;
-    croak 'expected a Net::Nostr::Filter'
-        unless blessed($filter) && $filter->isa('Net::Nostr::Filter');
+# Return each candidate once with all the filters that matched it.
+# The consumer marks streams done after spending their individual limits.
+sub _matching_cursor {
+    my ($self, $streams, $history) = @_;
     $self->_db;
-    my $args = $filter->_copy_args;
-    my $selection = Net::Nostr::Filter->new($args);
-    my $limit = $unlimited ? undef : $selection->limit;
-    return sub { return undef } if defined $limit && !$limit;
-
-    my $cursor = $self->_open_cursor($args);
-    my ($rows, $emitted) = ([], 0);
+    my @active = @$streams;
+    my $cursor = $self->_open_cursor(map { $_->{filter}->_copy_args } @active);
+    my $rows = [];
     return sub {
-        return undef unless $cursor;
+        return unless $cursor;
         # The local guard closes the portal even if decoding throws.
         my $guard = $cursor;
         undef $cursor;
+        @active = grep { !$_->{done} } @active;
+        return unless @active;
         my $token = $self->{writing} || $self->{reading};
         croak 'invalid cursor outside its transaction' unless $token && $guard->{token} == $token;
         while (1) {
@@ -408,33 +451,61 @@ sub _cursor {
                 $rows = $self->_db->selectall_arrayref("FETCH FORWARD 32 FROM $guard->{name}");
                 unless (@$rows) {
                     $guard->_close;
-                    return undef;
+                    return;
                 }
             }
             my $event = _decode(@{shift @$rows});
             next if !$history && $event->is_expired;
-            next unless $selection->matches($event);
-            if (defined $limit && ++$emitted >= $limit) {
-                $guard->_close;
-                $rows = [];
-            } else {
-                $cursor = $guard;
-            }
-            return $event;
+            my @matched = grep { $_->{filter}->matches($event) } @active;
+            next unless @matched;
+            $cursor = $guard;
+            return ($event, \@matched);
         }
+    };
+}
+
+sub _cursor {
+    my ($self, $filters, $history, $unlimited) = @_;
+    croak 'filters must be an array reference' unless ref($filters) eq 'ARRAY';
+    my @streams;
+    for my $filter (@$filters) {
+        croak 'expected a Net::Nostr::Filter'
+            unless blessed($filter) && $filter->isa('Net::Nostr::Filter');
+        my $selection = Net::Nostr::Filter->new($filter->_copy_args);
+        my $limit = $unlimited ? undef : $selection->limit;
+        next if defined $limit && !$limit;
+        push @streams, {filter => $selection, limit => $limit, n => 0};
+    }
+    unless (@streams) {
+        $self->_db;
+        return sub { return undef };
+    }
+    my $remaining = scalar @streams;
+    my $next = $self->_matching_cursor(\@streams, $history);
+    return sub {
+        return undef unless $next;
+        my ($event, $matched) = $next->();
+        return undef unless $event;
+        for my $stream (@$matched) {
+            next unless defined $stream->{limit} && ++$stream->{n} >= $stream->{limit};
+            $stream->{done} = 1;
+            $remaining--;
+        }
+        undef $next unless $remaining;
+        return $event;
     };
 }
 
 sub query_cursor {
     my ($self, $filter) = @_;
     croak 'query_cursor requires one filter' unless @_ == 2;
-    return $self->_cursor($filter, 0, 0);
+    return $self->_cursor([$filter], 0, 0);
 }
 
 sub history_cursor {
     my ($self, $filter) = @_;
     croak 'history_cursor requires one filter' unless @_ == 2;
-    return $self->_cursor($filter, 1, 0);
+    return $self->_cursor([$filter], 1, 0);
 }
 
 {
@@ -472,25 +543,20 @@ sub all_events {
     return \@events;
 }
 
-sub _union {
-    my ($self, $filters, $results) = @_;
-    croak 'filters must be an array reference' unless ref($filters) eq 'ARRAY';
-    $self->_db;
-    return Net::Nostr::RelayStore::_merge_cursors(
-        $results, map { $self->_cursor($_, 0, !$results) } @$filters
-    );
-}
-
 sub query {
     my ($self, $filters) = @_;
+    my $next = $self->_cursor($filters, 0, 0);
     my @events;
-    $self->_union($filters, \@events);
+    while (my $event = $next->()) { push @events, $event }
     return \@events;
 }
 
 sub count {
     my ($self, $filters) = @_;
-    return $self->_union($filters, undef);
+    my $next = $self->_cursor($filters, 0, 1);
+    my $count = 0;
+    $count++ while $next->();
+    return $count;
 }
 
 1;
@@ -533,8 +599,10 @@ Call L</deploy_schema> on each new store before using it.
 
 C<dbh> must be a connected, idle PostgreSQL DBI handle with C<AutoCommit>
 and C<RaiseError> enabled and no C<HandleError> or C<HandleSetErr>
-callbacks. Keep these settings in place. The store uses this handle
-directly without taking ownership of its lifetime.
+callbacks. The store uses question mark placeholders and rejects
+C<pg_placeholder_dollaronly> at construction and on subsequent handle
+checks. Keep these settings in place. The store uses this handle directly
+without taking ownership of its lifetime.
 
 C<dsn> is a DBI connection string beginning with C<dbi:Pg:>. Optional
 C<username> and C<password> are accepted only with C<dsn>. All three
@@ -555,6 +623,9 @@ Deploys the tables C<nostr_schema>, C<nostr_events> and C<nostr_tags>
 and their indexes in one transaction. Returns 1. The store qualifies
 table names with the schema selected by C<current_schema()> at
 construction. Set the search path to trusted schemas before construction.
+Changing C<pg_enable_utf8> between operations, for example when sharing
+an idle handle with Net::Blossom, preserves the original schema even for
+non-ASCII names. The store leaves the caller's driver setting unchanged.
 The initial deployment requires permission to create tables and indexes
 there. Repeated deployments take the same transaction-scoped advisory
 lock and check version 1, required columns, index names and the cascading
@@ -641,8 +712,9 @@ coordinates. Returns the number of distinct events deleted.
 =head2 clear
 
 Deletes all retained events and their tag entries. Returns 1. Leaves
-other tables alone. Suppressed event deletions cause this method,
-L</delete_by_id> and L</delete_matching> to abort the transaction.
+other tables alone. If a trigger suppresses an event deletion or leaves
+tag entries for a deleted event, this method, L</delete_by_id> and
+L</delete_matching> abort the entire write transaction.
 
 =head2 event_count
 
@@ -661,19 +733,23 @@ histories.
 Takes an array reference of L<Net::Nostr::Filter> objects. Returns an
 array reference of distinct unexpired matches ordered by descending
 C<created_at> and ascending ID. Each filter spends its own limit before
-deduplication. A zero limit selects nothing.
+deduplication. A zero limit selects nothing. All filters in one query
+select candidates from a single PostgreSQL snapshot.
 
 =head2 count
 
 Takes the same filters and counts distinct unexpired matches ignoring
-limits. The merge keeps one pending event per filter.
+limits. Uses one snapshot for all filters and counts matches as they
+are read, without materializing the result set.
 
 =head2 query_cursor
 
 Takes one filter and returns a synchronous code reference. Yields
 unexpired matches in query order, respecting the filter limit. The
 relay supplies an unlimited filter and checks access before counting
-an event toward the requested limit.
+an event toward the requested limit. For a multi-filter request the
+relay streams all candidates from a single PostgreSQL cursor so that
+a concurrent replacement cannot split the result across snapshots.
 
 =head2 history_cursor
 
@@ -692,8 +768,8 @@ throw and end the scan. Drop the code reference to close early.
 Each PostgreSQL cursor holds a snapshot from its declaration and fetches
 up to 32 rows at a time. Outside a write callback, interleaved cursors
 share a read-only C<READ COMMITTED> transaction. Separate point reads,
-including group authorization checks, see new commits. Cursors opened at
-different times may see different snapshots. The last cursor releases
+including group authorization checks, see new commits. Independently
+opened cursors may see different snapshots. The last cursor releases
 the transaction. Finish or drop all cursors before writing or reusing
 the handle for application SQL. Inside L</with_transaction>, cursors
 use that transaction and cannot escape it.
