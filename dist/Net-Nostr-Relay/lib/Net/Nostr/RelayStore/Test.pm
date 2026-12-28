@@ -66,6 +66,8 @@ sub run_storage_contract_tests {
         _queries($store, $key, $other);
         $store->clear;
         is($store->event_count, 0, 'clear removes all events');
+        _decimal_kinds($store, $key);
+        $store->clear;
         _versions($store, $key, $other);
         if (_supports_history($store)) {
             my @past = map { _signed($key, 14142, $_, 'retained', ['expiration','99']) } (15, 10);
@@ -165,6 +167,36 @@ sub _queries {
         undef $early;
         _check_cursor($store->query_cursor($exact), [$first], 'query after early close');
     }
+}
+
+sub _decimal_kinds {
+    my ($store, $key) = @_;
+    my $pk = $key->pubkey_hex;
+    my $note = _signed($key, '0001', 10, 'note');
+    my $meta = _signed($key, '000', 20, '{}');
+    my $post = _signed($key, '030023', 30, 'post', ['d', '001']);
+    $store->store($_) for $note, $meta, $post;
+
+    my $filter = Net::Nostr::Filter->new(kinds => [1, 30023]);
+    is_deeply(_ids(@{$store->query([$filter])}), _ids($post, $note), 'query padded event kinds');
+    is($store->count([$filter]), 2, 'count padded event kinds');
+    _check_cursor($store->history_cursor($filter), [$post, $note], 'decimal kind history')
+        if _supports_history($store);
+    _check_cursor($store->query_cursor($filter), [$post, $note], 'decimal kind query')
+        if $store->can('query_cursor');
+
+    for my $kind (0, '00') {
+        my $found = $store->find_replaceable($pk, $kind);
+        is($found && $found->id, $meta->id, "lookup replaceable kind $kind");
+    }
+    for my $kind (30023, '0030023') {
+        my $found = $store->find_addressable($pk, $kind, '001');
+        is($found && $found->id, $post->id, "lookup addressable kind $kind");
+    }
+    is($store->find_addressable($pk, 30023, '1'), undef, 'identifier remains literal');
+    is($store->delete_matching($pk, [], ["0:$pk:", "30023:$pk:001"], 30), 2,
+        'canonical coordinates remove both padded kinds');
+    is_deeply(_ids(@{$store->all_events}), _ids($note), 'unrelated note retained');
 }
 
 sub _versions {
@@ -286,7 +318,9 @@ disabling eviction.
 
 Checks signed event round trips, individual filter predicates, tag
 conjunctions, independent limits, ordering, counts, expiration, retained
-versions and deletion. Supported cursors are checked in scalar context.
+versions and deletion. Checks that decimal kinds with leading zeros
+work in queries, counts, coordinate lookups and deletions. Supported
+cursors are checked in scalar context.
 For L<Net::Nostr::RelayStore> subclasses, inherited history scans are
 tested only when the subclass opts in. Transaction tests check callback
 context, single execution, rejection of nesting and rollback.

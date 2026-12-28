@@ -1,5 +1,10 @@
 Unreleased (1.003001)
 
+  - Normalize decimal event kinds to integers at construction so filters
+    match before and after serialization. Reject references (including
+    JSON booleans), non-ASCII digits and scalars whose numeric and
+    decimal string values disagree.
+
   - Preserve large decimal time bounds and limits in local filter copies.
     JSON export continues to use native numeric scalars.
 

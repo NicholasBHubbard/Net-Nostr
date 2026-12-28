@@ -1,5 +1,9 @@
 Unreleased (1.004000)
 
+  - Match decimal kinds with leading zeros consistently in stored and
+    live queries, counts, replacements and coordinate lookups. Check
+    this behavior in the shared relay store tests.
+
   - Use one PostgreSQL candidate snapshot for multi-filter each_visible,
     REQ and COUNT reads, including during concurrent replacements.
 

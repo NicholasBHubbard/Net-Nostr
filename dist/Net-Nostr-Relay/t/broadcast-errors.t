@@ -57,4 +57,19 @@ for my $failure (qw(access send)) {
     };
 }
 
+subtest 'kind subscriptions and replacement use the same decimal kind' => sub {
+    my $relay = Net::Nostr::Relay->new;
+    my $peer = bless {messages => []}, 'Local::Peer';
+    $relay->_connections({c => $peer});
+    $relay->_subscriptions({});
+    $relay->_handle_req('c', 'live', Net::Nostr::Filter->new(kinds => [30023]));
+    my $key = make_key_from_hex('1' x 64);
+    my $first = signed_event($key, kind => '030023', created_at => 10, tags => [['d', '001']]);
+    my $next = signed_event($key, kind => 30023, created_at => 20, tags => [['d', '001']]);
+    $relay->_handle_event('c', $_) for $first, $next;
+    is_deeply([map { $_->[2]{id} } grep { $_->[0] eq 'EVENT' } @{$peer->{messages}}],
+        [$first->id, $next->id], 'both publications delivered once');
+    is_deeply([map { $_->id } @{$relay->events}], [$next->id], 'one retained version');
+};
+
 done_testing;

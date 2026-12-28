@@ -7,6 +7,7 @@ use Net::Nostr::_ConstructorArgs ();
 
 use Carp qw(croak);
 use Scalar::Util qw(blessed);
+use Net::Nostr::Event ();
 use Net::Nostr::Filter;
 
 sub new {
@@ -142,13 +143,17 @@ sub get_by_id {
 
 sub find_replaceable {
     my ($self, $pubkey, $kind) = @_;
-    my $key = "$pubkey:$kind";
+    $kind = Net::Nostr::Event::_normalize_kind($kind);
+    return undef unless defined $kind;
+    my $key = join ':', $pubkey, $kind;
     return $self->{_by_pubkey_kind}{$key};
 }
 
 sub find_addressable {
     my ($self, $pubkey, $kind, $d_tag) = @_;
-    my $key = "$pubkey:$kind:$d_tag";
+    $kind = Net::Nostr::Event::_normalize_kind($kind);
+    return undef unless defined $kind;
+    my $key = join ':', $pubkey, $kind, $d_tag;
     return $self->{_by_pubkey_kind_dtag}{$key};
 }
 
@@ -661,7 +666,9 @@ Returns the newest stored replaceable event for the given pubkey and kind,
 or C<undef> if none exists. When the store holds multiple versions (e.g.
 an older event not yet cleaned up by the relay), this always returns the
 one with the highest C<created_at> (lowest C<id> as tiebreak).
-Replaceable kinds are 0, 3, and 10000-19999.
+Replaceable kinds are 0, 3, and 10000-19999. A decimal C<$kind> string
+with leading zeros matches the same kind as the integer value.
+Invalid kinds return C<undef>.
 
 =head2 find_addressable
 
@@ -670,7 +677,9 @@ Replaceable kinds are 0, 3, and 10000-19999.
 Returns the newest stored addressable event for the given pubkey, kind,
 and d tag, or C<undef> if none exists. When the store holds multiple
 versions, this always returns the one with the highest C<created_at>
-(lowest C<id> as tiebreak). Addressable kinds are 30000-39999.
+(lowest C<id> as tiebreak). Addressable kinds are 30000-39999. Leading
+zeros in a decimal C<$kind> string are ignored. The C<$d_tag> value
+must match exactly, including any leading zeros. Invalid kinds return C<undef>.
 
 =head2 delete_by_id
 
