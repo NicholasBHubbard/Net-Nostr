@@ -3,6 +3,7 @@
 Run from the repository root with the dependencies of Core, Relay and
 the selected stores installed. The script loads the checkout's modules
 and calls the storage APIs directly. The default memory run needs no DBI.
+See [local measurements](RESULTS.md) for a comparison.
 
 ```sh
 perl maint/bench/benchmark.pl
