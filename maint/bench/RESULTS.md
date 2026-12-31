@@ -70,6 +70,9 @@ bulk-loaded with `COPY` and both tables were analyzed before profiling.
 Their ordered ID digests matched the original benchmark. Loading was
 outside the measurements. The table above and CSV retain the original
 end-to-end runs.
+The CSV's original `time_range` samples used the newest 11 seconds.
+The current workload uses an interior window so that the limit cannot
+hide a missing time bound. Those timings are not directly comparable.
 
 All times below are milliseconds. Tag and author/topic overlap are
 medians of 20 calls after one warmup, with a limit of 20 per filter.
@@ -101,6 +104,30 @@ match. In a separate instrumented run, decoding and validating the
 The count still checks expiration and exact tag values in Perl. These
 measurements cover direct store calls. Relay authorization has its own
 per-event checks.
+
+## Common and repeated tags
+
+The review fixture used 20,000 events with a common tag, one of ten
+group tags and a unique tag on each event. Each query requested up to
+20 matches. The table gives median milliseconds for seven calls against
+the same PostgreSQL 17.12 tables, first after `COPY` and `ANALYZE`, then
+after `VACUUM ANALYZE`. The comparison starts at `1b03512`.
+
+| Query | Fresh, before | Fresh, fixed | Vacuumed, before | Vacuumed, fixed |
+| --- | ---: | ---: | ---: | ---: |
+| Common tag | 27.29 | 2.03 | 1.99 | 2.04 |
+| Same value 32 times | 881.07 | 2.16 | 8.55 | 3.80 |
+| Unique tag | 1.20 | 1.16 | 1.66 | 1.75 |
+
+The original plan for 32 repeated values used 32 tag scans and, on
+fresh tables, 32 sorts. Both revised plans used a single ordered index
+scan with no sort. The direct join lets PostgreSQL plan for the first
+cursor fetch. Different statistics can still produce different plans.
+
+Use `--common-tag` for a similar comparison through the normal store
+insertion path. That workload keeps the seeded topic distribution and
+adds the common and unique tags. With 20,000 events, all three stores
+returned the same ordered history.
 
 ## DBI scope
 

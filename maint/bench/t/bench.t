@@ -44,6 +44,16 @@ is($stats->{kind}{samples}, 3, 'warmup excluded');
 is($stats->{insert_one}{samples}, 3, 'standalone inserts');
 is($memory->{database_bytes}, undef, 'no file size for memory');
 is($memory->{count}, 73, 'mutations restore fixture size');
+my ($dense_ok, $dense_json) = run_cli('--backend', 'memory', @options, '--common-tag');
+ok($dense_ok, 'run the common-tag workload');
+if ($dense_ok) {
+    my $report = JSON::decode_json($dense_json);
+    is($report->{common_tag}, 1, 'record dense workload in report');
+    my $dense = $report->{runs}[0];
+    isnt($dense->{history_sha256}, $memory->{history_sha256}, 'extra tags change fixtures');
+    is($dense->{metrics}{tag_common}{samples}, 3, 'measure ubiquitous tag');
+    is($dense->{metrics}{tag_repeated}{samples}, 3, 'measure duplicate values');
+}
 
 my (undef, $again) = run_cli('--backend', 'memory', @options, '--batch-size', 7);
 is(JSON::decode_json($again)->{runs}[0]{history_sha256}, $memory->{history_sha256},
@@ -83,6 +93,25 @@ is(int($summary->{per_second} + 0.5), 2000, 'total units divided by total time')
     like($@, qr/mismatch/, 'fail closed on reordered results');
 }
 
+for my $bound (qw(since until both exclusive_since exclusive_until)) {
+    no warnings 'redefine';
+    my $query = Net::Nostr::RelayStore->can('query');
+    local *Net::Nostr::RelayStore::query = sub {
+        my ($store, $filters) = @_;
+        if (defined $filters->[0]->since) {
+            my $args = $filters->[0]->_copy_args;
+            delete $args->{since} if $bound eq 'since' || $bound eq 'both';
+            delete $args->{until} if $bound eq 'until' || $bound eq 'both';
+            $args->{since}++ if $bound eq 'exclusive_since';
+            $args->{until}-- if $bound eq 'exclusive_until';
+            $filters = [Net::Nostr::Filter->new($args)];
+        }
+        return $query->($store, $filters);
+    };
+    eval { StoreBench::_run('memory', {events => 73, batch_size => 16, seed => 42, samples => 1}) };
+    like($@, qr/time_range query mismatch/, "detect mishandled bounds: $bound");
+}
+
 SKIP: {
     skip 'DBD::SQLite unavailable', 1 unless eval { require DBD::SQLite; 1 };
     subtest 'isolated SQLite database' => sub {
@@ -117,6 +146,17 @@ SKIP: {
             'identical history on all stores');
         cmp_ok($runs->[2]{database_bytes}, '>', 0, 'table and index size');
         is($runs->[2]{conflicts}, 3, 'PostgreSQL contention');
+        my ($ok, $out) = run_cli('--backend', 'all', @options, '--common-tag');
+        ok($ok, 'common tag fixture agrees across all backends');
+        if ($ok) {
+            my $dense = JSON::decode_json($out)->{runs};
+            is_deeply([map { $_->{metrics}{tag_common}{samples} } @$dense],
+                [3, 3, 3], 'all workers use the common tag option');
+            is($dense->[2]{metrics}{tag_common_vacuumed}{samples}, 3,
+                'repeat PostgreSQL common tag scan after vacuum');
+            is($dense->[2]{metrics}{tag_repeated_vacuumed}{samples}, 3,
+                'repeat PostgreSQL duplicate scan after vacuum');
+        }
         eval { StoreBench::_with_store('postgres', sub { die "interrupted\n" }) };
         is($@, "interrupted\n", 'propagate failure');
         is_deeply($schemas->(), $before, 'cleanup on success and failure');

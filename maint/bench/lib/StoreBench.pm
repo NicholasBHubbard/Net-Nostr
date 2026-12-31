@@ -103,15 +103,17 @@ sub _peak_rss {
 # Hash the seed and row number instead of relying on platform-specific rand.
 use constant _LATEST => 1_700_000_000;
 sub _fixture {
-    my ($seed, $i) = @_;
+    my ($seed, $i, $common_tag) = @_;
     my $hash = sha256_hex("$seed/$i");
     my $author = $i % 11 ? 1 + hex(substr($hash, 0, 4)) % 1023 : 0;
     my $topic = $i % 101 ? 1 + hex(substr($hash, 4, 4)) % 255 : 0;
+    my @tags = (['t', "topic$topic"]);
+    push @tags, ['t', 'common'], ['t', "row$i"] if $common_tag;
     return Net::Nostr::Event->new(
         pubkey => sha256_hex("$seed/author/$author"),
         created_at => _LATEST - int($i / 4),
         kind => $i % 10 < 7 ? 1 : $i % 2 ? 7 : 4,
-        tags => [['t', "topic$topic"]],
+        tags => \@tags,
         content => "$i " . ($hash x (1 + hex(substr($hash, 8, 1)) % 6)),
     );
 }
@@ -129,11 +131,20 @@ sub _load {
     my ($store, $config, $times) = @_;
     my ($n, $size, $seed) = @{$config}{qw(events batch_size seed)};
     my $hot = sha256_hex("$seed/author/0");
-    my $since = _LATEST - 10;
+    # Keep both boundaries inside the fixture and below the 20-row limit.
+    # Very small fixtures may have only one distinct timestamp.
+    my $span = int(($n - 1) / 4);
+    my $middle = _LATEST - int($span / 2);
+    my $radius = $span >= 4 ? 1 : 0;
+    my ($since, $until) = ($middle - $radius, $middle + $radius);
     my %filters = (
         author => { authors => [$hot] }, kind => { kinds => [1] },
-        tag => { '#t' => ['topic0'] }, time_range => { since => $since, until => _LATEST },
+        tag => { '#t' => ['topic0'] }, time_range => { since => $since, until => $until },
     );
+    if ($config->{common_tag}) {
+        $filters{tag_common} = { '#t' => ['common'] };
+        $filters{tag_repeated} = { '#t' => [('common') x 32] };
+    }
     my %queries = map { $_ => [Net::Nostr::Filter->new(%{$filters{$_}}, limit => 20)] } keys %filters;
     $queries{overlap} = [@{$queries{author}}, @{$queries{tag}}];
 
@@ -142,7 +153,7 @@ sub _load {
     my ($count, $loaded) = (0, 0);
     for (my $base = 0; $base < $n; $base += 4) {
         my $end = $base + 3 < $n ? $base + 3 : $n - 1;
-        my @group = map { _fixture($seed, $_) } $base .. $end;
+        my @group = map { _fixture($seed, $_, $config->{common_tag}) } $base .. $end;
         # Independent reference, bounded by the query limits. Record each
         # filter's top 20 before taking the union in NIP-01 order.
         for my $e (sort { $a->id cmp $b->id } @group) {
@@ -150,7 +161,8 @@ sub _load {
             $digest->add($e->id);
             my %matches = (
                 author => $e->pubkey eq $hot, kind => $e->kind == 1,
-                tag => $e->_tags->[0][1] eq 'topic0', time_range => $e->created_at >= $since,
+                tag => $e->_tags->[0][1] eq 'topic0',
+                time_range => $e->created_at >= $since && $e->created_at <= $until,
             );
             $count++ if $matches{author} || $matches{tag};
             my $selected = 0;
@@ -160,6 +172,8 @@ sub _load {
                 $selected = 1 if $name eq 'author' || $name eq 'tag';
             }
             push @{$expected{overlap}}, $e->id if $selected;
+            push @{$expected{tag_common}}, $e->id
+                if $config->{common_tag} && @{$expected{tag_common} //= []} < 20;
         }
         for my $e (@group) {
             push @batch, $e;
@@ -174,7 +188,15 @@ sub _load {
         }
     }
     die "load count mismatch\n" unless $store->event_count == $n;
+    $expected{tag_repeated} = $expected{tag_common} if $config->{common_tag};
     return ($point, \%queries, \%expected, $count, $digest->hexdigest);
+}
+
+sub _check_query {
+    my ($store, $record, $name, $query, $expected) = @_;
+    my $rows = _measure($record, $name, sub { $store->query($query) });
+    die "$name query mismatch\n"
+        unless join(',', map { $_->id } @$rows) eq join(',', @$expected);
 }
 
 sub _reads {
@@ -184,9 +206,7 @@ sub _reads {
         my $row = _measure($record, 'lookup', sub { $store->get_by_id($point->id) });
         die "lookup mismatch\n" unless $row && $row->id eq $point->id;
         for my $name (sort keys %$queries) {
-            my $rows = _measure($record, $name, sub { $store->query($queries->{$name}) });
-            die "$name query mismatch\n"
-                unless join(',', map { $_->id } @$rows) eq join(',', @{$expected->{$name}});
+            _check_query($store, $record, $name, $queries->{$name}, $expected->{$name});
         }
     }
     my $total = _measure($times, 'count', sub { $store->count($queries->{overlap}) });
@@ -282,7 +302,21 @@ sub _run {
         my @reference = _load($store, $config, \%times);
         my %report = (backend => $name, history_sha256 => $reference[-1], database_bytes => undef);
         _size($name, $store, \%report);
+        my $compare_vacuum = $name eq 'postgres' && $config->{common_tag};
+        if ($compare_vacuum) {
+            $store->dbh->do("ANALYZE $_") for qw(nostr_events nostr_tags);
+        }
         _reads($store, $config, \%times, @reference);
+        if ($compare_vacuum) {
+            $store->dbh->do("VACUUM ANALYZE $_") for qw(nostr_events nostr_tags);
+            my (undef, $queries, $expected) = @reference;
+            for my $sample (0 .. $config->{samples}) {
+                for my $label (qw(tag_common tag_repeated)) {
+                    _check_query($store, $sample ? \%times : undef, "${label}_vacuumed",
+                        $queries->{$label}, $expected->{$label});
+                }
+            }
+        }
         _mutations($store, $config, \%times);
         $report{conflicts} = _contention($store, $other, $config, \%times) if $other;
         $report{count} = 0 + $store->event_count;

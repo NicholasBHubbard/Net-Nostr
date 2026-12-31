@@ -15,17 +15,19 @@ Usage: perl maint/bench/benchmark.pl [options]
   --batch-size N     rows per transaction (default 100)
   --samples N        repetitions for short operations (default 20)
   --seed N           deterministic dataset seed (default 42)
+  --common-tag       add ubiquitous and repeated tag lookups
   --json             print a machine-readable report
 PostgreSQL requires NOSTR_BENCH_PG_DSN for a disposable test database.
 HELP
 
-my ($backend, $json, $help) = ('memory', 0, 0);
+my ($backend, $json, $help, $common_tag) = ('memory', 0, 0, 0);
 my %config = (events => 1000, batch_size => 100, samples => 20, seed => 42);
 Getopt::Long::Configure(qw(no_auto_abbrev no_ignore_case));
 GetOptions(
     'backend=s' => \$backend, 'json' => \$json, 'help' => \$help,
     'events=s' => \$config{events}, 'batch-size=s' => \$config{batch_size},
     'samples=s' => \$config{samples}, 'seed=s' => \$config{seed},
+    'common-tag' => \$common_tag,
 ) or die $usage;
 if ($help) { print $usage; exit 0 }
 die $usage if @ARGV || $backend !~ /\A(?:memory|sqlite|postgres|all)\z/;
@@ -39,6 +41,7 @@ die "Set NOSTR_BENCH_PG_DSN to a PostgreSQL test database\n"
     if ($backend eq 'postgres' || $backend eq 'all')
     && ($ENV{NOSTR_BENCH_PG_DSN} // '') !~ /\Adbi:Pg:/;
 
+$config{common_tag} = $common_tag;
 my $codec = JSON->new->canonical;
 my @runs;
 if ($backend eq 'all') {
@@ -46,7 +49,8 @@ if ($backend eq 'all') {
     for my $name (qw(memory sqlite postgres)) {
         open my $fh, '-|', $^X, $0, '--backend', $name, '--json',
             '--events', $config{events}, '--batch-size', $config{batch_size},
-            '--samples', $config{samples}, '--seed', $config{seed} or die $!;
+            '--samples', $config{samples}, '--seed', $config{seed},
+            ($common_tag ? '--common-tag' : ()) or die $!;
         local $/;
         my $output = <$fh>;
         close $fh or die "$name benchmark failed\n";
