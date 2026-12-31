@@ -15,6 +15,9 @@ This repository contains six Perl distributions:
 
 Full API documentation: https://metacpan.org/pod/Net::Nostr
 
+See the [relay store benchmarks](maint/bench/README.md) for reproducible
+memory, SQLite and PostgreSQL measurements.
+
 ## Supported NIPs
 
 Conformance target: [nostr-protocol/nips commit c3fd9af1](https://github.com/nostr-protocol/nips/commit/c3fd9af17939316bf6d0d83a5759100f8b0a1bdb)

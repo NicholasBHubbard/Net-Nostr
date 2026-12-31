@@ -1,5 +1,13 @@
 Unreleased (1.004000)
 
+  - Check expiration when selecting limited in-memory results so a
+    clock tick cannot discard an already selected match. Look up
+    repeated tag values once per filter.
+
+  - Use the in-memory time index for small limits on popular authors,
+    kinds and tag values. Avoid sorting candidates for counts and sorting them
+    twice for unlimited queries.
+
   - Match decimal kinds with leading zeros consistently in stored and
     live queries, counts, replacements and coordinate lookups. Check
     this behavior in the shared relay store tests.

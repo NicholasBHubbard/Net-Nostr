@@ -278,16 +278,23 @@ sub query {
 
     for my $filter (@$filters) {
         $number++;
-        my $candidates = $self->_candidates_for($filter);
         my $limit = $filter->limit;
+        next if defined $limit && !$limit;
+        my ($candidates, $selected) = $self->_candidates_for($filter, $limit);
+        # Only a truncating limit needs ordering before the final union.
+        if (defined $limit && $limit < @$candidates && $candidates != $self->{_ordered}) {
+            $candidates = $self->_sort_events($candidates);
+        }
         my $count = 0;
 
         for my $event (@$candidates) {
             last if defined $limit && $count >= $limit;
-            next if $event->is_expired;
             my $id = $event->id;
             next if ($last_filter{$id} // 0) == $number;
-            next unless $filter->matches($event);
+            unless ($selected) {
+                next if $event->is_expired;
+                next unless $filter->matches($event);
+            }
             # Charge a match to every filter, but emit it only once.
             push @results, $event unless exists $last_filter{$id};
             $last_filter{$id} = $number;
@@ -311,7 +318,7 @@ sub count {
     my $total = 0;
 
     for my $filter (@$filters) {
-        my $candidates = $self->_candidates_for($filter);
+        my ($candidates) = $self->_candidates_for($filter);
         for my $event (@$candidates) {
             next if $event->is_expired;
             next if $seen{$event->id};
@@ -410,8 +417,33 @@ sub _insert_ordered {
     splice @$ordered, $lo, 0, $event;
 }
 
+# Try the newest rows first when the expected scan for a limit is
+# cheaper than enumerating the bucket. Bound the work even when matches
+# cluster in older history or other filter conditions exclude most rows.
+sub _bucket_candidates {
+    my ($self, $bucket, $filter, $limit) = @_;
+    return [] unless $bucket;
+    my $size = keys %$bucket;
+    my $ordered = $self->{_ordered};
+    if (defined $limit && $limit < $size && $limit * @$ordered <= $size * $size) {
+        my @recent;
+        for my $i (0 .. $size - 1) {
+            my $event = $ordered->[$i];
+            next unless exists $bucket->{$event->id};
+            next if $event->is_expired || !$filter->matches($event);
+            push @recent, $event;
+            return (\@recent, 1) if @recent == $limit;
+        }
+        return (\@recent, 1) if $size == @$ordered;
+    }
+    return [values %$bucket];
+}
+
+# The optional second return value marks a completed selection. Rechecking
+# expiration after truncation could lose a slot with no way to refill it.
+# COUNT and unlimited queries can consume index buckets in any order.
 sub _candidates_for {
-    my ($self, $filter) = @_;
+    my ($self, $filter, $limit) = @_;
 
     # 1. ids -- tightest
     if ($filter->ids) {
@@ -420,7 +452,7 @@ sub _candidates_for {
             my $e = $self->{_by_id}{$id};
             push @events, $e if $e;
         }
-        return $self->_sort_events(\@events);
+        return \@events;
     }
 
     # 2. authors + kinds -- intersect
@@ -437,35 +469,35 @@ sub _candidates_for {
                 push @events, $idx->{$id} if $by_author{$id};
             }
         }
-        return $self->_sort_events(\@events);
+        return \@events;
     }
 
-    # 3. authors only
-    if ($filter->authors) {
+    # 3. authors or kinds
+    if ($filter->authors || $filter->kinds) {
+        my ($index, $values) = $filter->authors
+            ? ($self->{_by_pubkey}, $filter->authors)
+            : ($self->{_by_kind}, $filter->kinds);
+        return $self->_bucket_candidates($index->{$values->[0]}, $filter, $limit)
+            if @$values == 1;
         my @events;
-        for my $pk (@{$filter->authors}) {
-            my $idx = $self->{_by_pubkey}{$pk} // {};
-            push @events, values %$idx;
+        for my $value (@$values) {
+            push @events, values %{$index->{$value} // {}};
         }
-        return $self->_sort_events(\@events);
+        return \@events;
     }
 
-    # 4. kinds only
-    if ($filter->kinds) {
-        my @events;
-        for my $k (@{$filter->kinds}) {
-            my $idx = $self->{_by_kind}{$k} // {};
-            push @events, values %$idx;
-        }
-        return $self->_sort_events(\@events);
-    }
-
-    # 5. tag filters
+    # 4. tag filters
     if ($filter->_tag_filters) {
         my @letters = keys %{$filter->_tag_filters};
         if (@letters) {
             my $letter = $letters[0];
             my $values = $filter->_tag_filters->{$letter};
+            if (@$values > 1) {
+                my %seen_value;
+                $values = [grep { !$seen_value{$_}++ } @$values];
+            }
+            return $self->_bucket_candidates($self->{_by_tag}{"$letter:$values->[0]"}, $filter, $limit)
+                if @$values == 1;
             my @events;
             my %seen;
             for my $val (@$values) {
@@ -476,11 +508,11 @@ sub _candidates_for {
                     push @events, $idx->{$id};
                 }
             }
-            return $self->_sort_events(\@events);
+            return \@events;
         }
     }
 
-    # 6. fallback -- use pre-sorted ordered list
+    # 5. fallback -- use pre-sorted ordered list
     return $self->{_ordered};
 }
 
@@ -584,8 +616,9 @@ Net::Nostr::RelayStore - Indexed in-memory event storage for Nostr relays
 
 Provides indexed in-memory event storage for L<Net::Nostr::Relay>. Events
 are indexed by id, pubkey, kind, pubkey+kind (replaceable), pubkey+kind+d_tag
-(addressable), and tag values. Queries use the narrowest applicable index
-as the candidate set, then post-filter with L<Net::Nostr::Filter/matches>.
+(addressable), and tag values. Queries select candidates from these indexes
+or walk the time index directly for small limits on common authors,
+kinds and tag values. L<Net::Nostr::Filter/matches> checks the conditions.
 
 This is the default storage backend. Third-party backends (SQLite, LMDB, etc.)
 can implement the same method interface and be passed to L<Net::Nostr::Relay>
@@ -722,11 +755,13 @@ overlap between ids and coordinates do not count an event more than once.
 
 Returns an arrayref of events matching any of the given filters (OR across
 filters, AND within each filter). Results are sorted by C<created_at> DESC
-then C<id> ASC. Expired events (NIP-40) are excluded. Events matching
+then C<id> ASC. The store checks expiration (NIP-40) when selecting
+each match, before charging it to the filter's limit. Events matching
 multiple filters are deduplicated. Each filter's C<limit> is respected
 independently. An event matching two filters counts toward both limits
 even though it appears only once. A C<limit> of 0 returns no events for
-that filter.
+that filter. The store can stop scanning an ordered index as soon as it
+has enough matches for that filter.
 
     my $results = $store->query([
         Net::Nostr::Filter->new(kinds => [1], limit => 10),
@@ -738,7 +773,7 @@ that filter.
     my $n = $store->count(\@filters);
 
 Counts distinct matching events across filters. Ignores filter limits
-and excludes expired events.
+and excludes expired events. Counting does not require sorting candidates.
 
 =head2 history_cursor
 
