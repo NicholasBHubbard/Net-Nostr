@@ -3,8 +3,9 @@
 SQLite handled the most inserts among the persistent stores at each size.
 At one million events SQLite loaded about 7,000 events/s and PostgreSQL
 about 1,700. PostgreSQL streamed full history about 19% faster at that
-size. The PostgreSQL tag query grew from 1.9 ms to 184 ms as the dataset
-grew. Its query plan is worth inspecting before changing any indexes.
+size. The original PostgreSQL tag query grew from 1.9 ms to 184 ms as
+the dataset grew. The [PostgreSQL profile](#postgresql-profile) below
+compares the original and revised queries on the same data.
 
 ## Conditions
 
@@ -59,6 +60,47 @@ selected bucket. If recent events yield too few matches it falls back
 to the complete bucket. This explains the lower tag latency at one
 million rows than at 100,000 with this particular distribution. The
 larger bucket made the time index worthwhile.
+
+## PostgreSQL profile
+
+This follow-up compares the PostgreSQL implementation at `63ecf61` with
+the revised cursor queries. Both used the same tables on the local
+PostgreSQL 17.12 server described above. The seed 42 fixtures were
+bulk-loaded with `COPY` and both tables were analyzed before profiling.
+Their ordered ID digests matched the original benchmark. Loading was
+outside the measurements. The table above and CSV retain the original
+end-to-end runs.
+
+All times below are milliseconds. Tag and author/topic overlap are
+medians of 20 calls after one warmup, with a limit of 20 per filter.
+Count is one uninstrumented call for the entire author/topic union.
+
+| Events | Operation | Original | Revised |
+| ---: | --- | ---: | ---: |
+| 100,000 | Tag | 12.865 | 1.724 |
+| 100,000 | Overlap | 19.743 | 14.482 |
+| 100,000 | Count | 641 | 532 |
+| 1,000,000 | Tag | 231.984 | 2.422 |
+| 1,000,000 | Overlap | 22.589 | 9.141 |
+| 1,000,000 | Count | 7,227 | 5,346 |
+
+At one million rows, `EXPLAIN (ANALYZE, BUFFERS, TIMING OFF)` on
+`DECLARE ... NO SCROLL CURSOR` showed the original tag plan sorting
+9,901 matches and spilling 5,216 KiB to temporary storage. Ordering
+by the timestamp and ID in `nostr_tag_lookup` removed that sort. The
+cursor can deliver the first batch without reading all matches. For
+the overlap query PostgreSQL used `Merge Append` and `Unique` on keys
+from the author and tag indexes before joining to event bodies. These
+plans depend on PostgreSQL statistics and the distribution of values.
+
+Both counts returned 99,910. Removing the ordering requirement let
+PostgreSQL scan the events table sequentially and check a hashed set
+of tag matches. The store stops checking each event at its first exact
+match. In a separate instrumented run, decoding and validating the
+99,910 candidate bodies still took 2.59 seconds out of 6.11 seconds.
+The count still checks expiration and exact tag values in Perl. These
+measurements cover direct store calls. Relay authorization has its own
+per-event checks.
 
 ## DBI scope
 

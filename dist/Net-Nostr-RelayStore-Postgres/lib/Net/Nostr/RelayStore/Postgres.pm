@@ -355,21 +355,26 @@ sub clear {
     });
 }
 
+sub _time_bounds {
+    my ($args, $column, $where, $bind) = @_;
+    for my $bound (qw(since until)) {
+        next unless defined $args->{$bound};
+        my $time = _time($args->{$bound});
+        if (!defined $time) {
+            push @$where, 'FALSE' if $bound eq 'since';
+            next;
+        }
+        push @$where, $bound eq 'since' ? "$column >= ?" : "$column <= ?";
+        push @$bind, $time;
+    }
+}
+
 # Filter::matches is authoritative. A very large list or many tag names
 # can exceed the protocol bind limit or make planning prohibitively costly.
 sub _predicate {
     my ($self, $args) = @_;
     my (@where, @bind);
-    for my $bound (qw(since until)) {
-        next unless defined $args->{$bound};
-        my $time = _time($args->{$bound});
-        if (!defined $time) {
-            push @where, 'FALSE' if $bound eq 'since';
-            next;
-        }
-        push @where, $bound eq 'since' ? 'e.created_at >= ?' : 'e.created_at <= ?';
-        push @bind, $time;
-    }
+    _time_bounds($args, 'e.created_at', \@where, \@bind);
     my %columns = (ids => 'id', authors => 'pubkey', kinds => 'kind');
     for my $field (qw(ids authors kinds), sort grep { /^#/ } keys %$args) {
         my $values = $args->{$field} or next;
@@ -388,13 +393,56 @@ sub _predicate {
     return (join(' AND ', @where), @bind);
 }
 
+# The tag index already has the event timestamp and ID in query order.
+# Equality on its leading column lets a cursor start there instead of
+# probing tags for each event. Author and kind indexes have the same
+# suffix, so overlapping streams can merge before fetching event bodies.
+sub _tag_scan_sql {
+    my ($self, @filters) = @_;
+    my (@parts, @bind);
+    for my $args (@filters) {
+        my @keys = grep { /^#/ || /\A(?:ids|authors|kinds)\z/ } keys %$args;
+        return unless @keys == 1 && $keys[0] ne 'ids';
+        my $key = $keys[0];
+        my $values = $args->{$key};
+        return if @parts + @$values > 32;
+        my $tag = $key =~ /^#/;
+        my ($table, $id, $column) = $tag
+            ? ($self->{tags}, 'event_id', 'token')
+            : ($self->{events}, 'id', $key eq 'authors' ? 'pubkey' : 'kind');
+        for my $value (@$values) {
+            my @where = ("t.$column = ?");
+            push @bind, $tag ? _token(substr($key, 1), $value) : $value;
+            _time_bounds($args, 't.created_at', \@where, \@bind);
+            push @parts, "SELECT t.created_at, t.$id AS id FROM $table AS t WHERE "
+                . join(' AND ', @where) . " ORDER BY t.created_at DESC, t.$id";
+        }
+    }
+    my $keys = $parts[0];
+    if (@parts > 1) {
+        my $union = join ' UNION ALL ', map { "($_)" } @parts;
+        $keys = "SELECT DISTINCT ON (created_at, id) created_at, id FROM ($union) AS u
+                 ORDER BY created_at DESC, id";
+    }
+    return ("SELECT k.id, e.body FROM ($keys) AS k JOIN $self->{events} AS e ON e.id = k.id
+             ORDER BY k.created_at DESC, k.id", @bind);
+}
+
 # One DECLARE gives the entire OR a single snapshot. If a branch has
 # no usable predicate, or the combined query exceeds the planning or
 # bind budget, scan in order and let the exact Perl filters decide.
 sub _scan_sql {
     my ($self, @filters) = @_;
+    if (@filters <= 32 && grep { grep { /^#/ } keys %$_ } @filters) {
+        my @sql = $self->_tag_scan_sql(@filters);
+        return @sql if @sql;
+    }
+    return $self->_predicate_sql('ORDER BY e.created_at DESC, e.id', @filters);
+}
+
+sub _predicate_sql {
+    my ($self, $order, @filters) = @_;
     my $select = "SELECT e.id, e.body FROM $self->{events} AS e";
-    my $order = 'ORDER BY e.created_at DESC, e.id';
     return "$select $order" if @filters > 32;
     my (@branches, @bind);
     for my $filter (@filters) {
@@ -409,8 +457,7 @@ sub _scan_sql {
 # A portal retains its own snapshot. READ COMMITTED gives separate access
 # checks a fresh snapshot, even when multiple portals share the handle.
 sub _open_cursor {
-    my ($self, @filters) = @_;
-    my ($sql, @bind) = $self->_scan_sql(@filters);
+    my ($self, $sql, @bind) = @_;
     my $db = $self->{dbh};
     my $start = !$self->{reading} && !$self->{writing};
     if ($start) {
@@ -428,13 +475,19 @@ sub _open_cursor {
     return $cursor;
 }
 
+sub _fetch {
+    my ($self, $cursor) = @_;
+    # pg_ping itself needs a round trip, so check at FETCH.
+    return $self->_db->selectall_arrayref("FETCH FORWARD 32 FROM $cursor->{name}");
+}
+
 # Return each candidate once with all the filters that matched it.
 # The consumer marks streams done after spending their individual limits.
 sub _matching_cursor {
     my ($self, $streams, $history) = @_;
     $self->_db;
     my @active = @$streams;
-    my $cursor = $self->_open_cursor(map { $_->{filter}->_copy_args } @active);
+    my $cursor = $self->_open_cursor($self->_scan_sql(map { $_->{filter}->_copy_args } @active));
     my $rows = [];
     return sub {
         return unless $cursor;
@@ -447,8 +500,7 @@ sub _matching_cursor {
         croak 'invalid cursor outside its transaction' unless $token && $guard->{token} == $token;
         while (1) {
             unless (@$rows) {
-                # pg_ping itself needs a round trip, so check at FETCH.
-                $rows = $self->_db->selectall_arrayref("FETCH FORWARD 32 FROM $guard->{name}");
+                $rows = $self->_fetch($guard);
                 unless (@$rows) {
                     $guard->_close;
                     return;
@@ -464,15 +516,23 @@ sub _matching_cursor {
     };
 }
 
-sub _cursor {
-    my ($self, $filters, $history, $unlimited) = @_;
+sub _selections {
+    my ($filters) = @_;
     croak 'filters must be an array reference' unless ref($filters) eq 'ARRAY';
-    my @streams;
+    my @selections;
     for my $filter (@$filters) {
         croak 'expected a Net::Nostr::Filter'
             unless blessed($filter) && $filter->isa('Net::Nostr::Filter');
-        my $selection = Net::Nostr::Filter->new($filter->_copy_args);
-        my $limit = $unlimited ? undef : $selection->limit;
+        push @selections, Net::Nostr::Filter->new($filter->_copy_args);
+    }
+    return @selections;
+}
+
+sub _cursor {
+    my ($self, $filters, $history) = @_;
+    my @streams;
+    for my $selection (_selections($filters)) {
+        my $limit = $selection->limit;
         next if defined $limit && !$limit;
         push @streams, {filter => $selection, limit => $limit, n => 0};
     }
@@ -499,13 +559,13 @@ sub _cursor {
 sub query_cursor {
     my ($self, $filter) = @_;
     croak 'query_cursor requires one filter' unless @_ == 2;
-    return $self->_cursor([$filter], 0, 0);
+    return $self->_cursor([$filter], 0);
 }
 
 sub history_cursor {
     my ($self, $filter) = @_;
     croak 'history_cursor requires one filter' unless @_ == 2;
-    return $self->_cursor([$filter], 1, 0);
+    return $self->_cursor([$filter], 1);
 }
 
 {
@@ -545,7 +605,7 @@ sub all_events {
 
 sub query {
     my ($self, $filters) = @_;
-    my $next = $self->_cursor($filters, 0, 0);
+    my $next = $self->_cursor($filters, 0);
     my @events;
     while (my $event = $next->()) { push @events, $event }
     return \@events;
@@ -553,9 +613,24 @@ sub query {
 
 sub count {
     my ($self, $filters) = @_;
-    my $next = $self->_cursor($filters, 0, 1);
+    my @selections = _selections($filters);
+    $self->_db;
+    return 0 unless @selections;
+
+    # The OR predicate yields each candidate once. Counts need no ordering
+    # or per-filter limit accounting, but still require exact Perl checks.
+    my $cursor = $self->_open_cursor($self->_predicate_sql('', map { $_->_copy_args } @selections));
     my $count = 0;
-    $count++ while $next->();
+    while (1) {
+        my $rows = $self->_fetch($cursor);
+        last unless @$rows;
+        for my $row (@$rows) {
+            my $event = _decode(@$row);
+            next if $event->is_expired;
+            $count++ if Net::Nostr::Filter->matches_any($event, @selections);
+        }
+    }
+    $cursor->_close;
     return $count;
 }
 
@@ -736,11 +811,20 @@ C<created_at> and ascending ID. Each filter spends its own limit before
 deduplication. A zero limit selects nothing. All filters in one query
 select candidates from a single PostgreSQL snapshot.
 
+For a tag lookup the store can read event IDs in timestamp order from
+the tag index. When each filter selects one tag name, authors or kinds,
+the store can merge up to 32 such index lookups before fetching event
+bodies. It still checks the exact filters and expiration before applying
+limits. More complex combinations use the general candidate scan.
+
 =head2 count
 
 Takes the same filters and counts distinct unexpired matches ignoring
-limits. Uses one snapshot for all filters and counts matches as they
-are read, without materializing the result set.
+limits. Uses one snapshot for all filters and reads candidates in
+batches without requesting a particular order. Each candidate undergoes
+the same stored event checks as in L</query>. The first matching filter
+is enough to count an unexpired event. The store does not materialize
+the result set.
 
 =head2 query_cursor
 

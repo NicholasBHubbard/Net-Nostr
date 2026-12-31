@@ -1,5 +1,10 @@
 Unreleased (0.001000)
 
+  - Read ordered tag matches from the existing index and merge
+    compatible tag, author and kind lookups before loading events.
+    Count without ordering candidates and stop checking filters after
+    the first exact match for each unexpired event.
+
   - Add an optional PostgreSQL relay store with explicit schema
     deployment, serializable event and application writes on one DBI
     handle, indexed queries and server cursors for retained history.
