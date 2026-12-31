@@ -399,31 +399,45 @@ sub _predicate {
 # suffix, so overlapping streams can merge before fetching event bodies.
 sub _tag_scan_sql {
     my ($self, @filters) = @_;
-    my (@parts, @bind);
+    my (@parts, @bind, %seen);
     for my $args (@filters) {
         my @keys = grep { /^#/ || /\A(?:ids|authors|kinds)\z/ } keys %$args;
         return unless @keys == 1 && $keys[0] ne 'ids';
         my $key = $keys[0];
         my $values = $args->{$key};
-        return if @parts + @$values > 32;
         my $tag = $key =~ /^#/;
         my ($table, $id, $column) = $tag
             ? ($self->{tags}, 'event_id', 'token')
             : ($self->{events}, 'id', $key eq 'authors' ? 'pubkey' : 'kind');
+        my @where = ("t.$column = ?");
+        my @bounds;
+        _time_bounds($args, 't.created_at', \@where, \@bounds);
+        my $predicate = join ' AND ', @where;
         for my $value (@$values) {
-            my @where = ("t.$column = ?");
-            push @bind, $tag ? _token(substr($key, 1), $value) : $value;
-            _time_bounds($args, 't.created_at', \@where, \@bind);
-            push @parts, "SELECT t.created_at, t.$id AS id FROM $table AS t WHERE "
-                . join(' AND ', @where) . " ORDER BY t.created_at DESC, t.$id";
+            my $lookup = $tag ? _token(substr($key, 1), $value) : $value;
+            # Bound values are hex or decimal. Share only identical SQL
+            # lookups. The original filters still spend independent limits.
+            next if $seen{join "\0", $predicate, $lookup, @bounds}++;
+            return if @parts == 32;
+            push @bind, $lookup, @bounds;
+            push @parts, [$table, $id, $predicate];
         }
     }
-    my $keys = $parts[0];
-    if (@parts > 1) {
-        my $union = join ' UNION ALL ', map { "($_)" } @parts;
-        $keys = "SELECT DISTINCT ON (created_at, id) created_at, id FROM ($union) AS u
-                 ORDER BY created_at DESC, id";
+    if (@parts == 1) {
+        # Let the cursor planner consider startup cost for the entire join.
+        # An independently ordered subquery can sort every popular tag hit.
+        my $where = $parts[0][2];
+        return ("SELECT e.id, e.body FROM $self->{tags} AS t
+                 JOIN $self->{events} AS e ON e.id = t.event_id
+                 WHERE $where ORDER BY t.created_at DESC, t.event_id", @bind);
     }
+    my $union = join ' UNION ALL ', map {
+        my ($table, $id, $where) = @$_;
+        "(SELECT t.created_at, t.$id AS id FROM $table AS t
+          WHERE $where ORDER BY t.created_at DESC, t.$id)"
+    } @parts;
+    my $keys = "SELECT DISTINCT ON (created_at, id) created_at, id FROM ($union) AS u
+                ORDER BY created_at DESC, id";
     return ("SELECT k.id, e.body FROM ($keys) AS k JOIN $self->{events} AS e ON e.id = k.id
              ORDER BY k.created_at DESC, k.id", @bind);
 }
@@ -433,7 +447,7 @@ sub _tag_scan_sql {
 # bind budget, scan in order and let the exact Perl filters decide.
 sub _scan_sql {
     my ($self, @filters) = @_;
-    if (@filters <= 32 && grep { grep { /^#/ } keys %$_ } @filters) {
+    if (grep { grep { /^#/ } keys %$_ } @filters) {
         my @sql = $self->_tag_scan_sql(@filters);
         return @sql if @sql;
     }
@@ -811,11 +825,13 @@ C<created_at> and ascending ID. Each filter spends its own limit before
 deduplication. A zero limit selects nothing. All filters in one query
 select candidates from a single PostgreSQL snapshot.
 
-For a tag lookup the store can read event IDs in timestamp order from
-the tag index. When each filter selects one tag name, authors or kinds,
-the store can merge up to 32 such index lookups before fetching event
-bodies. It still checks the exact filters and expiration before applying
-limits. More complex combinations use the general candidate scan.
+For one tag value the store joins the tag index directly to the event
+table in timestamp and ID order. Queries involving tags can merge up
+to 32 distinct index lookups when each filter selects one tag name,
+authors or kinds. Identical lookups with the same time bounds share a
+scan. The store checks the original filters and expiration before
+applying each limit independently. More complex combinations use the
+general candidate scan.
 
 =head2 count
 

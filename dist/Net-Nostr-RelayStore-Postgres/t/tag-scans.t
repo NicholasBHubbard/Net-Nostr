@@ -24,6 +24,8 @@ subtest 'tag keys supply ordered candidates' => sub {
     my ($sql, @bind) = $store->_scan_sql($tag->_copy_args);
     like($sql, qr/ORDER BY t\.created_at DESC, t\.event_id/i, 'walk the ordered tag index');
     unlike($sql, qr/EXISTS/i, 'no tag probe for each event');
+    unlike($sql, qr/FROM\s*\(SELECT.*?ORDER BY.*?\)\s+AS k/is,
+        'single tag lookup does not plan an independently sorted subquery');
     is_deeply([map { $_->id } @{$store->query([$tag])}], [$tie[0]->id],
         'expiry before limit and lexical tie order');
     my $next = $store->history_cursor($tag);
@@ -32,6 +34,30 @@ subtest 'tag keys supply ordered candidates' => sub {
         [map { $_->id } @tie, $rows[3]], 'inclusive range and one result across matching values');
     my $search = Net::Nostr::Filter->new('#t' => ['y'], search => 'row 3');
     is($store->query([$search])->[0]->id, $rows[3]->id, 'residual search still checked');
+};
+
+subtest 'budget distinct lookups, preserving bounds and filter semantics' => sub {
+    my @single = $store->_scan_sql($tag->_copy_args);
+    is_deeply([$store->_scan_sql(map { $tag->_copy_args } 1..33)], \@single,
+        'identical filters share one lookup before budgeting');
+    for my $n (2, 32, 33, 100) {
+        my $many = Net::Nostr::Filter->new('#t' => [('x') x $n]);
+        is_deeply([$store->_scan_sql($many->_copy_args)], \@single,
+            "$n occurrences of the same value use one index lookup");
+    }
+    my $second = Net::Nostr::Filter->new('#t' => ['x'], search => 'row 4', limit => 2);
+    is_deeply([$store->_scan_sql($tag->_copy_args, $second->_copy_args)], \@single,
+        'identical lookup across streams with different residual checks');
+    is_deeply([map { $_->id } @{$store->query([$tag, $second])}],
+        [map { $_->id } @tie], 'each stream retains its own limit');
+    my $later = Net::Nostr::Filter->new('#t' => ['y'], since => 4);
+    my $earlier = Net::Nostr::Filter->new('#t' => ['y'], until => 3);
+    is_deeply([map { $_->id } @{$store->query([$later, $earlier])}],
+        [map { $_->id } @rows[1,3]], 'distinct time windows for the same token survive');
+    my @distinct = ('x', map { "topic$_" } 1..31);
+    my ($at_cap, @args) = $store->_scan_sql({'#t' => [@distinct, @distinct]});
+    is(scalar @args, 32, 'duplicates do not consume the lookup budget');
+    like($at_cap, qr/UNION ALL/, '32 distinct keys use the merged plan');
 };
 
 subtest 'combine ordered keys before reading event bodies' => sub {
