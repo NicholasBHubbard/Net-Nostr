@@ -468,6 +468,23 @@ subtest 'limited reads and counts avoid sorting popular indexes' => sub {
         [grep { $_->created_at == 2 } @ordered], 'time restriction still applies when walking history');
 };
 
+subtest 'a second ticking over cannot empty a limited result' => sub {
+    my $store = Net::Nostr::RelayStore->new;
+    my $older = make_event(created_at => 1, kind => 1, tags => [['t', 'x']]);
+    my $newer = make_event(created_at => 2, kind => 1, tags => [['t', 'x'], ['expiration', '100']]);
+    $store->store($_) for ($older, $newer);
+    my $expired = Net::Nostr::Event->can('is_expired');
+    for my $field ({kinds => [1]}, {authors => [$older->pubkey]}, {'#t' => ['x']}) {
+        my $filter = Net::Nostr::Filter->new(%$field, limit => 1);
+        my $now = 100;
+        no warnings 'redefine';
+        local *Net::Nostr::Event::is_expired = sub { $expired->($_[0], $now++) };
+        is($store->query([$filter]), [$newer], 'keep the event selected before expiry');
+        is($now, 101, 'check expiration once for the selected row');
+        is($store->query([$filter]), [$older], 'next query passes the expired row');
+    }
+};
+
 subtest 'limited tag queries handle both recent and distant matches' => sub {
     my $store = Net::Nostr::RelayStore->new;
     my @rows = map { make_event(created_at => $_, tags => [['t', $_ % 5 ? 'other' : 'topic']]) } 1..500;
@@ -479,6 +496,10 @@ subtest 'limited tag queries handle both recent and distant matches' => sub {
     my $recent = Net::Nostr::Filter->new('#t' => ['topic'], limit => 2);
     is($store->query([$recent]), [@rows[499,494]], 'newest two matches');
     ok($calls < 100, 'no sort of the entire tag bucket');
+    $calls = 0;
+    my $repeated = Net::Nostr::Filter->new('#t' => [('topic') x 32], limit => 2);
+    is($store->query([$repeated]), [@rows[499,494]], 'duplicate values preserve matches');
+    ok($calls < 100, 'repeated values still use a single ordered lookup');
     my $older = Net::Nostr::Filter->new('#t' => ['topic'], until => 19, limit => 2);
     is($store->query([$older]), [@rows[14,9]], 'older matches outside the recent prefix');
 };

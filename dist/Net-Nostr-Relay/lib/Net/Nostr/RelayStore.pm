@@ -280,7 +280,7 @@ sub query {
         $number++;
         my $limit = $filter->limit;
         next if defined $limit && !$limit;
-        my $candidates = $self->_candidates_for($filter, $limit);
+        my ($candidates, $selected) = $self->_candidates_for($filter, $limit);
         # Only a truncating limit needs ordering before the final union.
         if (defined $limit && $limit < @$candidates && $candidates != $self->{_ordered}) {
             $candidates = $self->_sort_events($candidates);
@@ -289,10 +289,12 @@ sub query {
 
         for my $event (@$candidates) {
             last if defined $limit && $count >= $limit;
-            next if $event->is_expired;
             my $id = $event->id;
             next if ($last_filter{$id} // 0) == $number;
-            next unless $filter->matches($event);
+            unless ($selected) {
+                next if $event->is_expired;
+                next unless $filter->matches($event);
+            }
             # Charge a match to every filter, but emit it only once.
             push @results, $event unless exists $last_filter{$id};
             $last_filter{$id} = $number;
@@ -316,7 +318,7 @@ sub count {
     my $total = 0;
 
     for my $filter (@$filters) {
-        my $candidates = $self->_candidates_for($filter);
+        my ($candidates) = $self->_candidates_for($filter);
         for my $event (@$candidates) {
             next if $event->is_expired;
             next if $seen{$event->id};
@@ -430,12 +432,15 @@ sub _bucket_candidates {
             next unless exists $bucket->{$event->id};
             next if $event->is_expired || !$filter->matches($event);
             push @recent, $event;
-            return \@recent if @recent == $limit;
+            return (\@recent, 1) if @recent == $limit;
         }
+        return (\@recent, 1) if $size == @$ordered;
     }
     return [values %$bucket];
 }
 
+# The optional second return value marks a completed selection. Rechecking
+# expiration after truncation could lose a slot with no way to refill it.
 # COUNT and unlimited queries can consume index buckets in any order.
 sub _candidates_for {
     my ($self, $filter, $limit) = @_;
@@ -487,6 +492,10 @@ sub _candidates_for {
         if (@letters) {
             my $letter = $letters[0];
             my $values = $filter->_tag_filters->{$letter};
+            if (@$values > 1) {
+                my %seen_value;
+                $values = [grep { !$seen_value{$_}++ } @$values];
+            }
             return $self->_bucket_candidates($self->{_by_tag}{"$letter:$values->[0]"}, $filter, $limit)
                 if @$values == 1;
             my @events;
@@ -746,7 +755,8 @@ overlap between ids and coordinates do not count an event more than once.
 
 Returns an arrayref of events matching any of the given filters (OR across
 filters, AND within each filter). Results are sorted by C<created_at> DESC
-then C<id> ASC. Expired events (NIP-40) are excluded. Events matching
+then C<id> ASC. The store checks expiration (NIP-40) when selecting
+each match, before charging it to the filter's limit. Events matching
 multiple filters are deduplicated. Each filter's C<limit> is respected
 independently. An event matching two filters counts toward both limits
 even though it appears only once. A C<limit> of 0 returns no events for
