@@ -136,6 +136,27 @@ sub _check_read {
     }
 }
 
+# Only the coordinator switches SQLite journal mode. Synchronization is
+# connection-local, so configure it on each worker before timing starts.
+sub _durability {
+    my ($db, $cfg, $worker) = @_;
+    if ($cfg->{backend} eq 'postgres') {
+        return { map { $_ => scalar $db->selectrow_array("SHOW $_") }
+            qw(fsync full_page_writes synchronous_commit) };
+    }
+    my $mode = $cfg->{sqlite_journal};
+    if (defined $mode) {
+        $db->selectrow_array($mode eq 'wal' ? 'PRAGMA journal_mode=WAL' : 'PRAGMA journal_mode=DELETE')
+            unless $worker;
+        $db->do('PRAGMA synchronous=FULL');
+    }
+    my $actual = $db->selectrow_array('PRAGMA journal_mode');
+    my $sync = $db->selectrow_array('PRAGMA synchronous');
+    die "SQLite journal mode $mode unavailable (got $actual)\n" if defined $mode && $actual ne $mode;
+    die "SQLite synchronous FULL unavailable\n" if defined $mode && $sync != 2;
+    return {journal_mode => $actual, synchronous => 0 + $sync};
+}
+
 sub _connect {
     my ($cfg) = @_;
     my $store;
@@ -150,6 +171,10 @@ sub _connect {
         $db->do("SET statement_timeout TO '30s'");
         $db->{pg_errorlevel} = 2; # include SQLSTATE even after rollback
         $store = Net::Nostr::RelayStore::Postgres->new(dbh => $db);
+    }
+    my $settings = _durability($store->dbh, $cfg, 1);
+    for my $key (keys %$settings) {
+        die "worker durability differs for $key\n" unless $settings->{$key} eq $cfg->{durability}{$key};
     }
     $store->deploy_schema;
     if ($cfg->{backend} eq 'sqlite') {
@@ -325,9 +350,10 @@ sub _run {
     return StoreBench::_with_store($backend, sub {
         my ($store, undef, $target) = @_;
         my %report = (backend => $backend, workers => $cfg->{workers}, readers => $cfg->{readers});
+        my %pool = (%$cfg, backend => $backend, target => $target);
+        $pool{durability} = $report{durability} = _durability($store->dbh, \%pool);
         my @fixture = StoreBench::_load($store, {%$cfg, batch_size => 100}, undef);
         StoreBench::_size($backend, $store, \%report);
-        my %pool = (%$cfg, backend => $backend, target => $target);
         $report{insert} = _phase({%pool, phase => 'insert'}, $script);
         $store->with_transaction(sub {
             for my $kind (0, 30023) {

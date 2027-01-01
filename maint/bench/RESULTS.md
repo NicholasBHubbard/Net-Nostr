@@ -7,6 +7,9 @@ size. The original PostgreSQL tag query grew from 1.9 ms to 184 ms as
 the dataset grew. The [PostgreSQL profile](#postgresql-profile) below
 compares the original and revised queries on the same data.
 
+See [disk-backed concurrency](#disk-backed-concurrency) for the comparison
+with durable commits, SQLite WAL and up to 16 writers.
+
 ## Conditions
 
 One local run per backend and size on Linux with an Intel Core i7-1355U,
@@ -196,6 +199,100 @@ Even the larger samples describe short runs on a shared host.
 | 8 | PostgreSQL | 835 | 649 | 34.50 | 69.6% | 556–619 | 2.91 | 0.0% |
 | 16 | SQLite | 1,363 | 652 | 112.35 | 40.3% | 599–645 | 8.95 | 7.3% |
 | 16 | PostgreSQL | 646 | 565 | 74.35 | 74.6% | 885–1070 | 4.60 | 0.0% |
+
+## Disk-backed concurrency
+
+PostgreSQL led on independent inserts at every writer count. With 16
+writers and one continuous reader it reached 2,392 inserts/s, 5.6 times
+SQLite WAL and 13.6 times SQLite DELETE. Across the three trials the
+PostgreSQL rate ranged from 1,729 to 3,018 inserts/s. On tmpfs, medians
+for the same workload were 5,964 for PostgreSQL and 1,243 for SQLite
+DELETE. We only measured SQLite WAL on disk.
+
+SQLite WAL had the lowest read p95 during inserts at every writer count.
+At 16 writers it reduced read p95 from 94.54 ms with DELETE to 2.45 ms.
+Writer contention remained high. With WAL, 69.6% of inserts needed a
+retry, compared with 1.2% for PostgreSQL.
+
+When writers competed over shared replacements and deletions, SQLite
+WAL led at every writer count. With 16 writers and one reader it
+committed 1,061 transactions/s versus 352 for PostgreSQL. PostgreSQL
+retried 79.2% of transactions in that case.
+
+### Test conditions
+
+The [disk workload](README.md#disk-placement-and-durability) repeated
+the concurrent benchmark on Btrfs with Zstandard compression on a WD
+PC SN740 NVMe SSD. SQLite files, PostgreSQL data and PostgreSQL WAL
+were on the same volume. The host, engine and driver versions, fixture,
+worker counts, lock timeouts and retry budget matched the tmpfs runs.
+
+SQLite used FULL synchronization with both its default DELETE journal
+and its write-ahead log (WAL). PostgreSQL used a local socket with
+`fsync`, `synchronous_commit` and `full_page_writes` enabled and
+`wal_sync_method=fdatasync`. The DELETE and PostgreSQL trials used
+`82a0b13`. We checked their settings separately. The additional WAL
+trials used the same timed code with journal selection and verification
+during setup.
+
+Each trial started with 1,000 events. Writers submitted 100 independent
+inserts each, then 100 transactions each competing over the same two
+coordinates and deletion targets. A losing proposal can commit without
+changing a row. Shared transaction rates therefore include those
+commits. The 90 runs covered 111,600 transactions and 44,144 overlapping
+reads. All final state checks passed and every ordered history digest
+matched the corresponding tmpfs result.
+
+These short trials on a shared machine measure transaction latency
+with synchronization enabled. They do not test recovery after power
+loss or sustained operation on a large database.
+
+The tables show medians of three trials. Alone/s and Mixed/s are
+commits per second with zero and one reader, respectively. The remaining
+columns describe runs with one continuous reader. Latencies are in
+milliseconds including retries. Reads gives the range of overlapping
+read counts. See [the CSV](concurrency-disk.csv) for individual trials,
+retry rates, latency percentiles and final history digests.
+
+### Independent inserts on disk
+
+| Writers | Store | Alone/s | Mixed/s | Write p95 | Writes retried | Reads | Read p95 | Reads retried |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | SQLite DELETE | 205 | 184 | 6.82 | 0.0% | 25–37 | 42.92 | 68.0% |
+| 1 | SQLite WAL | 372 | 449 | 7.04 | 0.0% | 141–244 | 1.60 | 4.3% |
+| 1 | PostgreSQL | 484 | 535 | 2.22 | 0.0% | 108–165 | 2.01 | 0.0% |
+| 2 | SQLite DELETE | 193 | 185 | 33.11 | 7.0% | 34–46 | 132.16 | 68.4% |
+| 2 | SQLite WAL | 470 | 374 | 16.48 | 8.0% | 295–471 | 2.05 | 5.3% |
+| 2 | PostgreSQL | 518 | 864 | 2.84 | 0.0% | 90–126 | 3.46 | 0.0% |
+| 4 | SQLite DELETE | 178 | 182 | 110.99 | 16.5% | 91–128 | 100.44 | 65.9% |
+| 4 | SQLite WAL | 458 | 545 | 22.64 | 19.0% | 575–764 | 1.95 | 6.3% |
+| 4 | PostgreSQL | 1,340 | 1,585 | 3.10 | 0.0% | 103–144 | 2.28 | 0.0% |
+| 8 | SQLite DELETE | 192 | 185 | 199.04 | 40.2% | 209–224 | 71.86 | 62.2% |
+| 8 | SQLite WAL | 427 | 471 | 51.58 | 53.2% | 1182–1529 | 2.35 | 6.2% |
+| 8 | PostgreSQL | 2,237 | 1,798 | 6.83 | 0.1% | 131–228 | 3.42 | 0.0% |
+| 16 | SQLite DELETE | 159 | 176 | 365.20 | 62.6% | 319–440 | 94.54 | 67.8% |
+| 16 | SQLite WAL | 429 | 426 | 140.05 | 69.6% | 2251–3290 | 2.45 | 5.2% |
+| 16 | PostgreSQL | 2,176 | 2,392 | 9.15 | 1.2% | 154–256 | 4.59 | 0.0% |
+
+### Shared replacements and deletions on disk
+
+| Writers | Store | Alone/s | Mixed/s | Write p95 | Writes retried | Reads | Read p95 | Reads retried |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | SQLite DELETE | 139 | 118 | 10.46 | 0.0% | 41–95 | 28.12 | 61.0% |
+| 1 | SQLite WAL | 302 | 271 | 8.54 | 0.0% | 277–468 | 2.56 | 20.1% |
+| 1 | PostgreSQL | 148 | 144 | 12.10 | 0.0% | 478–621 | 2.09 | 0.0% |
+| 2 | SQLite DELETE | 248 | 205 | 11.65 | 3.5% | 119–140 | 22.00 | 33.9% |
+| 2 | SQLite WAL | 556 | 433 | 10.78 | 2.5% | 321–551 | 2.69 | 17.4% |
+| 2 | PostgreSQL | 294 | 220 | 18.33 | 41.0% | 489–595 | 3.10 | 0.0% |
+| 4 | SQLite DELETE | 486 | 299 | 36.93 | 9.2% | 185–254 | 17.16 | 19.9% |
+| 4 | SQLite WAL | 881 | 756 | 15.68 | 7.0% | 440–463 | 2.99 | 15.6% |
+| 4 | PostgreSQL | 461 | 368 | 30.00 | 61.5% | 566–702 | 2.77 | 0.0% |
+| 8 | SQLite DELETE | 705 | 350 | 95.51 | 19.1% | 345–371 | 22.91 | 15.8% |
+| 8 | SQLite WAL | 1,135 | 974 | 31.16 | 17.8% | 599–675 | 3.36 | 13.5% |
+| 8 | PostgreSQL | 407 | 442 | 52.53 | 74.0% | 716–900 | 3.09 | 0.0% |
+| 16 | SQLite DELETE | 499 | 423 | 201.03 | 38.8% | 642–679 | 18.64 | 12.4% |
+| 16 | SQLite WAL | 1,198 | 1,061 | 69.14 | 34.9% | 863–954 | 4.17 | 9.7% |
+| 16 | PostgreSQL | 497 | 352 | 127.43 | 79.2% | 1038–1395 | 5.61 | 0.0% |
 
 ## DBI scope
 

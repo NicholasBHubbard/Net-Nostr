@@ -16,6 +16,7 @@ if (@ARGV == 1 && $ARGV[0] eq '--worker') {
 my $usage = <<'HELP';
 Usage: perl maint/bench/concurrent.pl [options]
   --backend sqlite|postgres|all  (default sqlite)
+  --sqlite-journal delete|wal    use FULL synchronization with this journal
   --workers 1,2,4,8,16           writer counts, 1 to 64
   --readers N                    continuous readers, 0 to 64 (default 1)
   --events N                     baseline events (default 1000)
@@ -26,13 +27,17 @@ PostgreSQL requires NOSTR_BENCH_PG_DSN for a disposable database.
 HELP
 
 my ($backend, $workers, $json, $help) = ('sqlite', '1,2,4,8,16', 0, 0);
+my $journal;
 my %config = (events => 1000, samples => 100, seed => 42, readers => 1);
 Getopt::Long::Configure(qw(no_auto_abbrev no_ignore_case));
 GetOptions('backend=s' => \$backend, 'workers=s' => \$workers,
+    'sqlite-journal=s' => \$journal,
     'json' => \$json, 'help' => \$help,
     map { ("$_=s" => \$config{$_}) } keys %config) or die $usage;
 if ($help) { print $usage; exit 0 }
 die $usage if @ARGV || $backend !~ /\A(?:sqlite|postgres|all)\z/;
+die "Invalid sqlite-journal (choose delete or wal for a SQLite run)\n"
+    if defined $journal && ($backend eq 'postgres' || $journal !~ /\A(?:delete|wal)\z/);
 die "Set NOSTR_BENCH_PG_DSN to a PostgreSQL test database\n"
     if $backend ne 'sqlite' && ($ENV{NOSTR_BENCH_PG_DSN} // '') !~ /\Adbi:Pg:/;
 for my $key (keys %config) {
@@ -50,6 +55,7 @@ for my $n (@counts) {
     $n = 0 + $n;
 }
 my @runs;
+$config{sqlite_journal} = $journal if defined $journal;
 for my $name ($backend eq 'all' ? qw(sqlite postgres) : ($backend)) {
     for my $n (@counts) {
         push @runs, StoreBench::Concurrent::_run($name, {%config, workers => $n}, $0);
@@ -62,6 +68,7 @@ if ($json) {
     });
 } else {
     print "$config{events} baseline events, $config{samples} transactions per writer per phase\n";
+    print "SQLite journal $journal, synchronous FULL\n" if defined $journal;
     printf "%-10s %7s %7s %-7s %10s %10s %10s %15s %8s %10s %10s %14s\n",
         qw(backend writers readers phase commits/s write_p95 conflicts write_retry_pct reads read_p50 read_p95 read_retry_pct);
     for my $run (@runs) {

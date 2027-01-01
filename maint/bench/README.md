@@ -119,6 +119,53 @@ samples, and a PostgreSQL role with schema creation privileges. Writer
 counts must be distinct integers from 1 to 64. Reader counts range from
 0 to 64. With many processes, check the database connection limit first.
 
+### Disk placement and durability
+
+For a disk comparison, point `TMPDIR` at a writable directory on the
+intended volume before starting Perl. SQLite creates its temporary
+database there. Check that Perl actually uses the directory, since
+temporary file creation can fall back to another location. PostgreSQL
+uses the server's data and WAL directories regardless of the client's
+`TMPDIR`. Verify both locations on the server. A local socket says
+nothing about where the database resides.
+
+The following example assumes a local, disposable PostgreSQL cluster
+with its connection environment already set. On Linux, `df -T` can
+distinguish tmpfs from a disk filesystem.
+
+```sh
+TMPDIR=$(mktemp -d "$HOME/nostr-bench.XXXXXXXX") || exit 1
+export TMPDIR
+export PGDATABASE=nostr_bench
+export NOSTR_BENCH_PG_DSN="dbi:Pg:dbname=$PGDATABASE"
+perl -MFile::Temp -e 'my $d = File::Temp->newdir; print "$d\n"'
+df -T "$TMPDIR"
+psql -X -c 'SHOW data_directory' -c 'SHOW fsync' \
+    -c 'SHOW synchronous_commit' -c 'SHOW full_page_writes'
+perl maint/bench/concurrent.pl --backend sqlite --sqlite-journal delete --json
+perl maint/bench/concurrent.pl --backend sqlite --sqlite-journal wal --json
+perl maint/bench/concurrent.pl --backend postgres --json
+```
+
+Omitting `--sqlite-journal` preserves the driver's defaults. Passing
+`delete` or `wal` selects that journal and sets `synchronous=FULL` on
+the loading connection and every SQLite worker. The option works with
+`--backend sqlite` and `--backend all`. PostgreSQL keeps its existing
+settings. Each JSON run includes a `durability` object with SQLite's
+`journal_mode` and numeric `synchronous` (2 means FULL), or PostgreSQL's
+`fsync`, `synchronous_commit` and `full_page_writes`. Workers check
+these values against the coordinator before timing. A mismatch or
+unavailable journal mode stops the run.
+
+For the [disk measurements](RESULTS.md#disk-backed-concurrency), repeat
+the three-trial loop above with `TMPDIR` on disk and PostgreSQL's three
+settings on. Repeat the SQLite trials with `--sqlite-journal wal` and
+separate output filenames. Use `--sqlite-journal delete` for the first
+SQLite series if the defaults differ from DELETE and FULL. Remove the
+empty temporary directory after the last trial.
+
+### Workload phases
+
 Workers prepare their inputs and readers warm up before the coordinator
 releases the group. Each writer runs `--samples` transactions per phase
 as fast as it can. The two phases use the same database.

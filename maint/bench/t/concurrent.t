@@ -26,16 +26,53 @@ sub run_cli {
     for my $args ([qw(--backend postgres)], [qw(--backend all)], [qw(--backend memory)],
         [qw(--workers 0)], ['--workers', '1,,2'], ['--workers', '1,1'], [qw(--workers 65)],
         [qw(--readers -1)], [qw(--readers 65)], [qw(--samples 0)], [qw(--events 1.5)],
-        [qw(--seed invalid)], ['unexpected']) {
+        [qw(--seed invalid)], [qw(--sqlite-journal off)], ['--sqlite-journal', 'wal;'],
+        [qw(--backend postgres --sqlite-journal wal)], ['unexpected']) {
         my ($ok, $out) = run_cli('--events', 5, '--samples', 1, '--workers', 1, @$args, '--json');
         ok(!$ok && !length($out), "no report for @$args");
     }
     open STDERR, '>&', $saved or die $!;
     seek $errors, 0, 0 or die $!;
-    like(scalar <$errors>, qr/Set NOSTR_BENCH_PG_DSN/, 'explain PostgreSQL setup');
+    local $/;
+    my $messages = <$errors>;
+    like($messages, qr/Set NOSTR_BENCH_PG_DSN/, 'explain PostgreSQL setup');
+    is(scalar(() = $messages =~ /Invalid sqlite-journal/g), 3, 'reject invalid modes and PostgreSQL-only use');
 }
 
 require StoreBench::Concurrent;
+subtest 'SQLite durable journal selection' => sub {
+    plan skip_all => 'install DBD::SQLite' unless eval { require DBD::SQLite; 1 };
+    my $dir = File::Temp->newdir;
+    my $target = File::Spec->catfile("$dir", 'test.sqlite');
+    require Net::Nostr::RelayStore::SQLite;
+    my $db = Net::Nostr::RelayStore::SQLite->new(database => $target)->dbh;
+    my $wal = $db->selectrow_array('PRAGMA journal_mode=WAL') eq 'wal';
+    my $digest;
+    for my $mode ('delete', ($wal ? 'wal' : ())) {
+        my ($ok, $out) = run_cli(qw(--backend sqlite --workers 2 --readers 1 --events 12 --samples 3 --json),
+            '--sqlite-journal', $mode);
+        ok($ok, "run concurrent $mode") or next;
+        my $run = JSON::decode_json($out)->{runs}[0];
+        is_deeply($run->{durability}, {journal_mode=>$mode, synchronous=>2}, 'reported effective settings');
+        $digest //= $run->{history_sha256};
+        is($run->{history_sha256}, $digest, 'journal selection preserves final history');
+    }
+    $db->do('PRAGMA synchronous = OFF');
+    my $defaults = StoreBench::Concurrent::_durability($db, {backend=>'sqlite'});
+    is($defaults->{synchronous}, 0, 'omitting the option preserves connection settings');
+    StoreBench::Concurrent::_durability($db, {backend=>'sqlite', sqlite_journal=>'delete'});
+    is($db->selectrow_array('PRAGMA synchronous'), 2, 'explicit selection forces FULL');
+    is($db->selectrow_array('PRAGMA journal_mode'), 'delete', 'coordinator set the mode');
+    eval { StoreBench::Concurrent::_connect({backend=>'sqlite', target=>$target, sqlite_journal=>'wal'}) };
+    like($@, qr/journal mode/, 'worker refuses a mismatched database');
+    eval { StoreBench::Concurrent::_connect({backend=>'sqlite', target=>$target, sqlite_journal=>'delete',
+        durability=>{journal_mode=>'delete', synchronous=>0}}) };
+    like($@, qr/durability differs for synchronous/, 'worker checks synchronization against coordinator');
+    my $memory = Net::Nostr::RelayStore::SQLite->new(database => ':memory:')->dbh;
+    eval { StoreBench::Concurrent::_durability($memory, {backend=>'sqlite', sqlite_journal=>'wal'}) };
+    like($@, qr/journal mode/, 'detect silent SQLite fallback');
+};
+
 subtest 'retry only a known transient failure, with a finite budget' => sub {
     for my $case (['sqlite','database is locked'], ['postgres','ERROR:  40001: serialization failure'],
                   ['postgres','ERROR:  40P01: deadlock'], ['postgres','ERROR:  55P03: lock timeout']) {
@@ -207,6 +244,9 @@ for my $backend (qw(sqlite postgres)) {
             my $w = $run->{workers};
             is($run->{backend}, $backend, 'reported backend');
             is($run->{readers}, 1, 'reader alongside writers');
+            my @settings = $backend eq 'sqlite' ? qw(journal_mode synchronous)
+                : qw(fsync full_page_writes synchronous_commit);
+            is_deeply([sort keys %{$run->{durability}}], \@settings, 'record database durability defaults');
             for my $phase (qw(insert race)) {
                 my $m = $run->{$phase};
                 is($m->{writes}{samples}, $w * 12, "$phase committed workload");
