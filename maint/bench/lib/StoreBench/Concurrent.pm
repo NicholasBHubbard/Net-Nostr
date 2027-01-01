@@ -1,7 +1,7 @@
 package StoreBench::Concurrent;
 use strictures 2;
 use Digest::SHA qw(sha256_hex);
-use File::Spec ();
+use Fcntl qw(:flock);
 use File::Temp ();
 use IPC::Open2 qw(open2);
 use JSON ();
@@ -119,8 +119,13 @@ sub _check_read {
             die "invalid timeline snapshot\n" if $rows->[$i]->kind != 1
                 || ($i && !_newer($rows->[$i-1], $rows->[$i]));
         }
-        die "timeline snapshot regressed\n" if $last->{1} && _newer($last->{1}, $rows->[0]);
-        $last->{1} = $rows->[0];
+        # Inserts can only displace a previous result past the page limit.
+        my %visible = map { $_->id => 1 } @$rows;
+        for my $old (@{$last->{page} // []}) {
+            next if $visible{$old->id};
+            die "timeline snapshot lost a note\n" unless @$rows == 20 && _newer($rows->[-1], $old);
+        }
+        $last->{page} = $rows;
     } else {
         my %current = map { $_->kind => $_ } @$rows;
         die "invalid coordinate snapshot\n"
@@ -185,9 +190,22 @@ sub _connect {
     return $store;
 }
 
+# The coordinator holds an exclusive lock through the last write. The OS
+# releases it even if the coordinator dies without removing the file.
+sub _running {
+    my ($cfg) = @_;
+    open my $gate, '<', $cfg->{gate} or die "open coordinator lock: $!";
+    return sub {
+        return 0 if flock($gate, LOCK_SH | LOCK_NB);
+        return 1 if $!{EWOULDBLOCK} || $!{EAGAIN};
+        die "check coordinator lock: $!";
+    };
+}
+
 sub _writer {
     my ($cfg, $store, $id) = @_;
     my $insert = $cfg->{phase} eq 'insert';
+    my $running = _running($cfg);
     my @jobs;
     for my $step (1 .. $cfg->{samples}) {
         if ($insert) {
@@ -200,12 +218,14 @@ sub _writer {
         }
     }
     return sub {
-        my %stats = (deleted => 0, retries => 0, conflicts => 0, retried => 0);
+        my %stats = (retries => 0, conflicts => 0, retried => 0);
         $stats{start} = StoreBench::_now();
         for my $job (@jobs) {
+            die "benchmark coordinator stopped\n" unless $running->();
             my $start = StoreBench::_now();
-            $stats{deleted} += _retry($cfg->{backend}, \%stats, $job);
+            my $deleted = _retry($cfg->{backend}, \%stats, $job);
             push @{$stats{latency}}, StoreBench::_now() - $start;
+            push @{$stats{deletions}}, $deleted unless $insert;
         }
         $stats{end} = StoreBench::_now();
         return \%stats;
@@ -219,12 +239,16 @@ sub _reader {
         : Net::Nostr::Filter->new(kinds => [0, 30023]);
     my $read = sub { $store->query([$filter]) };
     my %last;
-    _check_read($cfg->{phase}, _retry($cfg->{backend}, {}, $read, undef, 1), \%last);
+    my $warmup = _retry($cfg->{backend}, {}, $read, undef, 1);
+    if ($cfg->{phase} eq 'insert') {
+        die "timeline warmup mismatch\n"
+            unless join(',', map { $_->id } @$warmup) eq join(',', @{$cfg->{timeline}});
+    }
+    _check_read($cfg->{phase}, $warmup, \%last);
+    my $running = _running($cfg);
     return sub {
         my @reads;
-        my $done = File::Spec->catfile($cfg->{dir}, 'done');
-        while (!-e $done) {
-            die "benchmark coordinator stopped\n" unless -d $cfg->{dir};
+        while ($running->()) {
             my %stats;
             my $start = StoreBench::_now();
             my $rows = _retry($cfg->{backend}, \%stats, $read, undef, 1);
@@ -251,15 +275,15 @@ sub _worker {
 # Each child acknowledges setup before the parent releases the group.
 sub _phase {
     my ($cfg, $script) = @_;
-    my $dir = File::Temp->newdir;
-    my $done = File::Spec->catfile("$dir", 'done');
+    my $gate = File::Temp->new;
+    flock($gate, LOCK_EX) or die "lock benchmark phase: $!";
     my (@children, @writers, @readers);
     local $SIG{PIPE} = 'IGNORE' unless $^O eq 'MSWin32';
     my $ok = eval {
         for my $id (1 .. $cfg->{workers} + $cfg->{readers}) {
             my $pid = open2(my $from, my $to, $^X, $script, '--worker');
             push @children, {pid => $pid, from => $from, to => $to};
-            print {$to} $json->encode({%$cfg, dir => "$dir", id => $id}), "\n" or die $!;
+            print {$to} $json->encode({%$cfg, gate => "$gate", id => $id}), "\n" or die $!;
         }
         for my $child (@children) {
             my $from = $child->{from};
@@ -272,8 +296,7 @@ sub _phase {
         }
         for my $i (0 .. $#children) {
             if ($i == $cfg->{workers}) {
-                open my $stop, '>', $done or die $!;
-                close $stop or die $!;
+                flock($gate, LOCK_UN) or die "unlock benchmark phase: $!";
             }
             my $child = $children[$i];
             my $from = delete $child->{from};
@@ -296,7 +319,7 @@ sub _phase {
         my $error = $@;
         # Unblock readers, workers waiting for start, and blocked pipe writes
         # before reaping children and allowing schema cleanup.
-        if (open my $stop, '>', $done) { close $stop }
+        close $gate;
         for my $child (@children) {
             close $child->{to} if $child->{to};
             close $child->{from} if $child->{from};
@@ -305,8 +328,27 @@ sub _phase {
         die $error;
     }
     my $stats = _aggregate(\@writers, \@readers);
-    $stats->{deleted} = sum(map { $_->{deleted} } @writers);
+    $stats->{deleted} = $cfg->{phase} eq 'race' ? _check_deletions(\@writers, $cfg->{samples}) : 0;
     return $stats;
+}
+
+# Every writer submits the same targets in step order. A duplicate
+# success for one target must never offset a miss on another.
+sub _check_deletions {
+    my ($writers, $samples) = @_;
+    my @totals = (0) x $samples;
+    for my $writer (@$writers) {
+        my $counts = $writer->{deletions};
+        die "incomplete deletion report\n" unless ref($counts) eq 'ARRAY' && @$counts == $samples;
+        for my $i (0 .. $#totals) {
+            die "invalid deletion count\n" unless defined $counts->[$i] && $counts->[$i] =~ /\A[01]\z/;
+            $totals[$i] += $counts->[$i];
+        }
+    }
+    for my $i (0 .. $#totals) {
+        die "shared deletion count mismatch at step " . ($i + 1) . "\n" unless $totals[$i] == 1;
+    }
+    return sum(@totals);
 }
 
 sub _verify {
@@ -352,9 +394,10 @@ sub _run {
         my %report = (backend => $backend, workers => $cfg->{workers}, readers => $cfg->{readers});
         my %pool = (%$cfg, backend => $backend, target => $target);
         $pool{durability} = $report{durability} = _durability($store->dbh, \%pool);
-        my @fixture = StoreBench::_load($store, {%$cfg, batch_size => 100}, undef);
+        my (undef, undef, $expected, undef, $baseline) =
+            StoreBench::_load($store, {%$cfg, batch_size => 100}, undef);
         StoreBench::_size($backend, $store, \%report);
-        $report{insert} = _phase({%pool, phase => 'insert'}, $script);
+        $report{insert} = _phase({%pool, phase => 'insert', timeline => $expected->{kind}}, $script);
         $store->with_transaction(sub {
             for my $kind (0, 30023) {
                 $store->store(_event($cfg, $kind, 0, 0)) or die "incumbent setup failed\n";
@@ -365,8 +408,7 @@ sub _run {
         });
         $report{race} = _phase({%pool, phase => 'race'}, $script);
         $report{deleted} = $report{race}{deleted};
-        die "shared deletion count mismatch\n" unless $report{deleted} == $cfg->{samples};
-        @report{qw(count history_sha256)} = _verify($store, $cfg, $fixture[-1]);
+        @report{qw(count history_sha256)} = _verify($store, $cfg, $baseline);
         return \%report;
     });
 }

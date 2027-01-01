@@ -167,11 +167,18 @@ empty temporary directory after the last trial.
 ### Workload phases
 
 Workers prepare their inputs and readers warm up before the coordinator
-releases the group. Each writer runs `--samples` transactions per phase
+releases the group. The coordinator holds a lock on a temporary file
+while writers run. Workers check the lock between operations so they
+stop even if the coordinator exits unexpectedly. Use a temporary
+directory on a filesystem that supports file locking.
+
+Each writer runs `--samples` transactions per phase
 as fast as it can. The two phases use the same database.
 
 1. **Insert** adds independent kind 1 notes. Readers request the latest
-   20 notes and check their order and that the newest note never regresses.
+   20 notes. The warmup must match the ordered IDs from the fixture.
+   Readers check the order of each subsequent page. A previously visible
+   note can disappear only when 20 newer notes displace it.
 2. **Race** makes all writers compete over the same kind 0 and kind 30023
    coordinates. Every writer proposes a version of both at each step.
    Later timestamps win, with the lowest event ID breaking ties. The
@@ -181,7 +188,8 @@ as fast as it can. The two phases use the same database.
    Readers check that both current versions are present together,
    have matching timestamps and never go backwards.
 
-The final check requires one successful deletion per target in total, all
+For each target, exactly one writer must report deleting one event and
+all other writers must report zero. The final check requires all
 inserts, the two independently calculated winners, the original backfill
 digest, and the correct history size and order. JSON includes a final
 history digest for comparisons with the same seed, event count, writer

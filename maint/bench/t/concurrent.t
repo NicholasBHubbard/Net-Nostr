@@ -3,6 +3,7 @@ use Test::More;
 use JSON ();
 use File::Spec ();
 use File::Temp ();
+use IPC::Open2 qw(open2);
 use FindBin;
 use lib "$FindBin::Bin/../lib";
 use lib map { "$FindBin::Bin/../../../dist/Net-Nostr-$_/lib" }
@@ -155,21 +156,90 @@ WORKER
     }
 };
 
+subtest 'each deletion target needs exactly one successful writer' => sub {
+    my $stub = File::Temp->new;
+    print {$stub} <<'WORKER';
+use JSON ();
+$| = 1;
+my $cfg = JSON::decode_json(scalar <STDIN>);
+print "ready\n";
+exit 0 unless <STDIN>;
+my $counts = $cfg->{reports}[$cfg->{id} - 1];
+print JSON::encode_json({start=>1, end=>3, latency=>[1,1], retries=>0, retried=>0,
+    conflicts=>0, deleted=>1, deletions=>$counts}), "\n";
+WORKER
+    close $stub or die $!;
+    my $phase = sub {
+        StoreBench::Concurrent::_phase({workers=>2, readers=>0, phase=>'race',
+            samples=>2, reports=>[@_]}, "$stub");
+    };
+    is($phase->([1,0], [0,1])->{deleted}, 2, 'different winners for different targets');
+    for my $reports ([[1,0],[1,0]], [[2,0],[-1,1]], [[0,1],[0,0]], [[1,0],[0]]) {
+        eval { $phase->(@$reports) };
+        like($@, qr/deletion/, 'reject duplicate, invalid or missing per-target counts');
+    }
+};
+
+sub hold_gate {
+    my ($dir) = @_;
+    my $gate = File::Spec->catfile("$dir", 'running');
+    my $pid = open2(my $from, my $to, $^X, '-e', <<'HOLDER', $gate);
+use Fcntl qw(:flock);
+use POSIX ();
+open my $gate, '>', shift or die $!;
+flock($gate, LOCK_EX) or die $!;
+$| = 1;
+print "ready\n";
+scalar <STDIN>;
+POSIX::_exit(0);
+HOLDER
+    is(scalar <$from>, "ready\n", 'coordinator owns the lock');
+    return ($gate, sub {
+        close $to or die $!;
+        waitpid($pid, 0);
+    });
+}
+
+subtest 'workers stop when the coordinator exits without cleaning up' => sub {
+    my $dir = File::Temp->newdir;
+    my ($gate, $stop) = hold_gate($dir);
+    my $cfg = {phase=>'insert', backend=>'sqlite', gate=>$gate, seed=>8};
+    my $first = StoreBench::Concurrent::_event($cfg, 1, 1, 1);
+    $cfg->{timeline} = [$first->id];
+    my $calls = 0;
+    no warnings 'redefine';
+    local *Net::Nostr::RelayStore::query = sub {
+        die "orphan kept reading\n" if ++$calls > 2;
+        $stop->() if $calls == 2;
+        return [$first];
+    };
+    my $read = StoreBench::Concurrent::_reader($cfg, Net::Nostr::RelayStore->new);
+    my $write = StoreBench::Concurrent::_writer({%$cfg, samples=>2}, Net::Nostr::RelayStore->new, 1);
+    eval { $read->() };
+    is($@, '', 'no further queries after coordinator exit');
+    is($calls, 2, 'warmup and one active read');
+    ok(-f $gate, 'stale file still exists');
+    $stop->() if $calls < 2;
+    eval { $write->() };
+    like($@, qr/coordinator stopped/, 'writer abandons outstanding work');
+};
+
 subtest 'reader warms up, retries a full query, and reports only timed reads' => sub {
     my $dir = File::Temp->newdir;
-    my $cfg = {phase=>'insert', backend=>'sqlite', dir=>"$dir", seed=>8};
+    my ($gate, $stop) = hold_gate($dir);
+    my $cfg = {phase=>'insert', backend=>'sqlite', gate=>$gate, seed=>8};
     my $store = Net::Nostr::RelayStore->new;
-    $store->store(StoreBench::Concurrent::_event($cfg, 1, 1, 1));
+    my $first = StoreBench::Concurrent::_event($cfg, 1, 1, 1);
+    $store->store($first);
+    $cfg->{timeline} = [$first->id];
     my $query = $store->can('query');
     my $calls = 0;
     no warnings 'redefine';
     local *Net::Nostr::RelayStore::query = sub {
         ++$calls;
         die "database changed during cursor scan\n" if $calls == 2;
-        if ($calls == 3) {
-            open my $stop, '>', File::Spec->catfile("$dir", 'done') or die $!;
-            close $stop or die $!;
-        }
+        $stop->() if $calls == 3;
+        die "reader did not stop\n" if $calls > 3;
         return $query->(@_);
     };
     my $read = StoreBench::Concurrent::_reader($cfg, $store);
@@ -178,6 +248,35 @@ subtest 'reader warms up, retries a full query, and reports only timed reads' =>
     is($calls, 3, 'invalidated read restarted');
     is(scalar @{$report->{reads}}, 1, 'one logical read');
     is($report->{reads}[0][2], 1, 'retry attached to timed read');
+};
+
+subtest 'insert readers require the full fixture page and retain visible notes' => sub {
+    my $cfg = {phase=>'insert', backend=>'sqlite', seed=>42};
+    my $store = Net::Nostr::RelayStore->new;
+    my (undef, undef, $expected) = StoreBench::_load($store, {%$cfg, events=>100, batch_size=>100}, undef);
+    $cfg->{timeline} = $expected->{kind};
+    my $page = $store->query([Net::Nostr::Filter->new(kinds=>[1], limit=>20)]);
+    is(scalar @$page, 20, 'full warmup available');
+    {
+        no warnings 'redefine';
+        local *Net::Nostr::RelayStore::query = sub { [$page->[0]] };
+        eval { StoreBench::Concurrent::_reader($cfg, $store) };
+        like($@, qr/timeline warmup/, 'reject truncated warmup');
+    }
+    my %last;
+    StoreBench::Concurrent::_check_read('insert', $page, \%last);
+    eval { StoreBench::Concurrent::_check_read('insert', [$page->[0]], \%last) };
+    like($@, qr/timeline snapshot/, 'reject a single result after a full page');
+
+    my %short;
+    StoreBench::Concurrent::_check_read('insert', [$page->[2]], \%short);
+    StoreBench::Concurrent::_check_read('insert', [@$page[1,2]], \%short);
+    eval { StoreBench::Concurrent::_check_read('insert', [@$page[0,1]], \%short) };
+    like($@, qr/timeline snapshot/, 'a short page cannot lose a note as it grows');
+    StoreBench::Concurrent::_check_read('insert', $page, \%short);
+    my $new = StoreBench::Concurrent::_event($cfg, 1, 1, 1);
+    StoreBench::Concurrent::_check_read('insert', [$new, @$page[0..18]], \%short);
+    pass('a new insertion may displace the oldest note at the limit');
 };
 
 subtest 'reader catches duplicate, missing and regressing versions' => sub {
