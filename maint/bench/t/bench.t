@@ -32,8 +32,12 @@ for my $name (qw(insert_batch insert_one lookup author kind tag time_range overl
                  history replaceable addressable delete_one delete_bulk)) {
     my $stat = $stats->{$name};
     ok($stat, "measured $name") or next;
-    cmp_ok($stat->{seconds}, '>', 0, 'positive elapsed time');
-    cmp_ok($stat->{per_second}, '>', 0, 'positive throughput');
+    cmp_ok($stat->{seconds}, '>=', 0, 'nonnegative elapsed time');
+    if ($stat->{seconds}) {
+        cmp_ok($stat->{per_second}, '>', 0, 'positive throughput');
+    } else {
+        is($stat->{per_second}, undef, 'no rate below timer resolution');
+    }
     cmp_ok($stat->{p50_ms}, '<=', $stat->{p95_ms}, 'ordered percentiles');
     cmp_ok($stat->{p95_ms}, '<=', $stat->{p99_ms}, 'ordered tail');
 }
@@ -81,6 +85,30 @@ ok($human_ok && $human =~ /memory/ && $human =~ /p95/ && $human =~ /history/, 's
 }
 
 require StoreBench;
+subtest 'one-sample reports survive operations shorter than a clock tick' => sub {
+    no warnings 'redefine';
+    local *StoreBench::_now = sub { 1 };
+    for my $format ('text', 'json') {
+        local @ARGV = (qw(--events 1 --samples 1), ($format eq 'json' ? '--json' : ()));
+        my ($output, $error) = ('', '');
+        {
+            local *STDOUT;
+            open STDOUT, '>', \$output or die $!;
+            do $script;
+            $error = $@;
+        }
+        is($error, '', "complete $format report with a coarse clock") or next;
+        if ($format eq 'json') {
+            my $lookup = JSON::decode_json($output)->{runs}[0]{metrics}{lookup};
+            is($lookup->{seconds}, 0, 'retain the measured interval');
+            ok(exists $lookup->{per_second} && !defined $lookup->{per_second}, 'unresolved rate is null');
+        } else {
+            like($output, qr/^lookup\s+1\s+operations\s+n\/a\s/m, 'no invented throughput');
+        }
+    }
+    eval { StoreBench::_summary([-1], 1, 'operations') };
+    ok($@, 'still reject backwards time');
+};
 my $summary = StoreBench::_summary([0.004, 0.001, 0.003, 0.002], 20);
 is($summary->{p50_ms}, 2, 'nearest rank median');
 is($summary->{p95_ms}, 4, 'nearest rank tail');

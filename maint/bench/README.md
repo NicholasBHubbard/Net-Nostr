@@ -83,6 +83,11 @@ nearest rank in milliseconds per timed call, so one insert sample covers
 a whole batch. With 20 samples p99 is the maximum. Count and history have
 one observation each. Repeat runs to assess variability.
 
+If all samples for an operation finish within a single clock tick,
+`benchmark.pl` records zero elapsed seconds and reports `per_second` as
+`null` in JSON or `n/a` in the table. Increase `--samples` for short
+operations to give the clock more chances to resolve the interval.
+
 Peak RSS is the Linux process high-water mark in KiB when available. It
 includes Perl and excludes the separate PostgreSQL server. Database bytes
 are measured immediately after load using SQLite page count times page
