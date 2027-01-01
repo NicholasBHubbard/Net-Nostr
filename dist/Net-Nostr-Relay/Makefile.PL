@@ -9,7 +9,7 @@ my %runtime_requires = (
     'AnyEvent::WebSocket::Server' => 0,
     'Class::Tiny'                 => 0,
     'CryptX'                      => 0,
-    'Crypt::PK::ECC::Schnorr'     => 0,
+    'Crypt::PK::ECC::Schnorr'     => '0.03',
     'JSON'                        => 0,
     'Net::Nostr::Core'            => '1.003001',
 );

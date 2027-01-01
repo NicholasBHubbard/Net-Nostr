@@ -289,6 +289,8 @@ sub _core_prereqs_in_tarball {
 sub _check_component_requirements {
     my ($meta) = @_;
     my $requires = $meta->{prereqs}{runtime}{requires};
+    is($requires->{'Crypt::PK::ECC::Schnorr'}, '0.03',
+        'Relay requires Crypt::PK::ECC::Schnorr 0.03 or later');
     my $requirements = CPAN::Meta::Requirements->from_string_hash($requires);
     for my $module (qw(Net::Nostr::Core)) {
         ok(exists $requires->{$module}, "$module is required");

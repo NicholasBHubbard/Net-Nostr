@@ -2,6 +2,9 @@
 
   - Raise the minimum supported Perl version from 5.16 to 5.36.
 
+  - Require Crypt::PK::ECC::Schnorr 0.03 or later for corrected CPAN
+    metadata that declares its Crypt::PRNG dependency.
+
   - Check expiration when selecting limited in-memory results so a
     clock tick cannot discard an already selected match. Look up
     repeated tag values once per filter.

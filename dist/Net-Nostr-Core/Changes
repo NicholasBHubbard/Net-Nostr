@@ -2,6 +2,9 @@
 
   - Raise the minimum supported Perl version from 5.16 to 5.36.
 
+  - Require Crypt::PK::ECC::Schnorr 0.03 or later for corrected CPAN
+    metadata that declares its Crypt::PRNG dependency.
+
   - Normalize decimal event kinds to integers at construction so filters
     match before and after serialization. Reject references (including
     JSON booleans), non-ASCII digits and scalars whose numeric and

@@ -268,6 +268,7 @@ sub _test_dist_metadata_core_prereqs {
     });
 
     is($exit, 0, 'Makefile.PL exits cleanly') or diag $output;
+    _check_schnorr_requirement(JSON::PP::decode_json(_slurp("$tmp/MYMETA.json")));
     is($manifest_exit, 0, 'make manifest exits cleanly') or diag $manifest_output;
     is($dist_exit, 0, 'make dist exits cleanly') or diag $dist_output;
     is($tarball_count, 1, 'one tarball created');
@@ -320,6 +321,12 @@ sub _run_in_dir {
     return @result;
 }
 
+sub _check_schnorr_requirement {
+    my ($meta) = @_;
+    is($meta->{prereqs}{runtime}{requires}{'Crypt::PK::ECC::Schnorr'}, '0.03',
+        'Core requires Crypt::PK::ECC::Schnorr 0.03 or later');
+}
+
 sub _core_prereqs_in_tarball {
     my ($tarball) = @_;
     my $tar = Archive::Tar->new;
@@ -328,6 +335,7 @@ sub _core_prereqs_in_tarball {
     die "$tarball missing META.json" unless defined $meta_file;
 
     my $meta = JSON::PP::decode_json($tar->get_content($meta_file));
+    _check_schnorr_requirement($meta);
     my @core_prereqs;
     for my $phase (sort keys %{ $meta->{prereqs} || {} }) {
         for my $relationship (sort keys %{ $meta->{prereqs}{$phase} || {} }) {
