@@ -7,6 +7,7 @@ use TestFixtures qw(connect_db store_for event);
 # Optional downstream check. Blossom is never an installation prerequisite.
 eval { require Net::Blossom::Server::Backend::SQLite; require Net::Blossom::Server; 1 }
     or do {
+        die $@ if $ENV{NET_NOSTR_BLOSSOM_COMPAT_TESTING};
         plan skip_all => 'Net::Blossom SQLite backend is optional'
             if $@ =~ m{^Can't locate Net/Blossom/Server/Backend/SQLite\.pm};
         die $@;

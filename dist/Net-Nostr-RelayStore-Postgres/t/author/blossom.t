@@ -3,9 +3,12 @@ use Test::More;
 use Digest::SHA qw(sha256_hex);
 use lib 'lib', 't/lib';
 use TestFixtures qw(test_schema connect_db store_for event unicode_schema);
+die "NOSTR_TEST_PG_DSN is required for Blossom compatibility testing\n"
+    if $ENV{NET_NOSTR_BLOSSOM_COMPAT_TESTING} && !$ENV{NOSTR_TEST_PG_DSN};
 test_schema();
 eval { require Net::Blossom::Server::Backend::Postgres; require Net::Blossom::Server; 1 }
     or do {
+        die $@ if $ENV{NET_NOSTR_BLOSSOM_COMPAT_TESTING};
         plan skip_all => 'optional Net::Blossom PostgreSQL backend unavailable'
             if $@ =~ m{^Can't locate Net/Blossom/Server/Backend/Postgres\.pm};
         die $@;
