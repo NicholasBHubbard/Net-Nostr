@@ -37,5 +37,10 @@ prerequisites are absent. Net::Blossom remains optional for Net::Nostr users.
 The shared suite varies construction and deployment order independently.
 It checks which store owns a transaction, whether its peer can recover after
 rollback or a failed commit, and whether event and blob operations preserve
-each other’s data. SQLite scans detect intervening writes. PostgreSQL
-downloads use a clone while the relay holds its cursor on the shared handle.
+each other’s data. It verifies that cleanup removes the intended events,
+blob metadata, owners and stored bytes. A DBI callback confirms the failed
+commit was attempted after a successful insert.
+
+SQLite tests exercise both locking preferences across transaction handoffs
+and verify that scans detect intervening writes. PostgreSQL downloads use
+a clone while the relay holds its cursor on the shared handle.

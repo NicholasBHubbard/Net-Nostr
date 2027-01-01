@@ -26,13 +26,20 @@ sub idle {
 }
 
 sub handoff {
-    my ($db, $owner, $peer) = @_;
+    my ($db, $owner, $peer, $immediate) = @_;
+    my $check_locking = sub {
+        my ($when) = @_;
+        return if $pg;
+        is(0 + $db->{sqlite_use_immediate_transaction}, $immediate,
+            "SQLite locking preference preserved after $when");
+    };
     my $entered = 0;
     $owner->with_transaction(sub {
         $db->do('INSERT INTO receipts VALUES (1)');
         my $nested = eval { $peer->with_transaction(sub { ++$entered }); 1 };
         ok(!$nested && !$entered, 'peer refuses to join the transaction');
     });
+    $check_locking->('commit');
     is($db->selectrow_array('SELECT count(*) FROM receipts'), 1, 'owner can still commit');
 
     my $failure = bless {}, 'Local::Failure';
@@ -43,26 +50,35 @@ sub handoff {
         });
     };
     is(refaddr($@), refaddr($failure), 'rollback preserves the original exception');
+    $check_locking->('callback exception');
     $peer->with_transaction(sub {
         is($db->selectrow_array('SELECT count(*) FROM receipts'), 1, 'peer sees rollback');
         $db->do('DELETE FROM receipts');
     });
+    $check_locking->('peer commit');
     ok(idle($db), 'peer returns the shared handle idle');
 
-    # The statement succeeds. Both engines check this foreign key at commit.
-    my $calls = 0;
+    # Distinguish a deferred constraint failure from a rejected INSERT.
+    my @steps;
+    my $callbacks = $db->{Callbacks};
+    $db->{Callbacks} = { commit => sub { push @steps, 'commit'; return } };
     eval {
         $owner->with_transaction(sub {
-            ++$calls;
-            $db->do('INSERT INTO pending VALUES (2)');
+            push @steps, 'callback';
+            my $rows = $db->do('INSERT INTO pending VALUES (2)');
+            push @steps, 'insert' if $rows == 1;
         });
     };
-    like($@, qr/foreign key/i, 'deferred constraint fails at commit');
-    is($calls, 1, 'failed commit did not replay the callback');
+    my $error = $@;
+    $db->{Callbacks} = $callbacks;
+    is_deeply(\@steps, [qw(callback insert commit)], 'one successful insert then one commit attempt');
+    like($error, qr/foreign key/i, 'deferred constraint fails at commit');
+    $check_locking->('failed commit');
     $peer->with_transaction(sub {
         is($db->selectrow_array('SELECT count(*) FROM pending'), 0, 'no pending write leaked');
         $db->do('INSERT INTO receipts VALUES (3)');
     });
+    $check_locking->('peer recovery');
     is($db->selectrow_array('SELECT id FROM receipts'), 3, 'peer can commit after recovery');
     $db->do('DELETE FROM receipts');
     ok(idle($db), 'both transaction layers recovered');
@@ -92,8 +108,16 @@ for my $construct (qw(Nostr Blossom)) {
 
             $db->do('CREATE TEMP TABLE receipts (id INTEGER PRIMARY KEY)');
             $db->do('CREATE TEMP TABLE pending (id INTEGER REFERENCES receipts(id) DEFERRABLE INITIALLY DEFERRED)');
-            subtest 'Nostr owns the transaction' => sub { handoff($db, $events, $metadata) };
-            subtest 'Blossom owns the transaction' => sub { handoff($db, $metadata, $events) };
+            for my $immediate ($pg ? (undef) : (0, 1)) {
+                my $mode = $pg ? '' : " (SQLite immediate=$immediate)";
+                $db->{sqlite_use_immediate_transaction} = $immediate unless $pg;
+                subtest "Nostr owns the transaction$mode" => sub {
+                    handoff($db, $events, $metadata, $immediate);
+                };
+                subtest "Blossom owns the transaction$mode" => sub {
+                    handoff($db, $metadata, $events, $immediate);
+                };
+            }
 
             # Both stores must keep the original schema after a search path change.
             $db->do('SET search_path TO pg_catalog') if $pg;
@@ -105,8 +129,10 @@ for my $construct (qw(Nostr Blossom)) {
             ok($server->receive_blob($bytes, pubkey => $note->pubkey)->created, 'fresh upload');
             ok(!$server->receive_blob($bytes, pubkey => $note->pubkey)->created, 'duplicate upload');
             is($events->get_by_id($note->id)->id, $note->id, 'event survives both uploads');
-            $events->clear;
+            ok($events->clear, 'relay reports successful cleanup');
+            is($events->event_count, 0, 'cleanup removed the event');
             is($metadata->owner_count($hash), 1, 'event cleanup preserves the owner');
+            my $storage_key = $metadata->find_blob($hash)->{storage_key};
             $events->store($note);
             $events->store(event(2));
             my $cursor = $events->history_cursor(Net::Nostr::Filter->new);
@@ -126,7 +152,11 @@ for my $construct (qw(Nostr Blossom)) {
                 is($body, $bytes, 'SQLite returns the original bytes');
                 is($cursor->()->created_at, 2, 'blob read preserves cursor');
             }
-            $storage->delete_blob($hash);
+            ok($storage->delete_blob($hash), 'Blossom reports successful deletion');
+            is($metadata->owner_count($hash), 0, 'deletion removed the owner');
+            is(scalar $metadata->find_blob($hash), undef, 'deletion removed the metadata');
+            # The backend lookup alone would hide an orphan once the metadata is gone.
+            ok(!defined $storage->blob_store->get_blob($storage_key), 'deletion removed the body');
             unless ($pg) {
                 eval { $cursor->() };
                 like($@, qr/database changed/, 'SQLite invalidates a scan after a blob write');
