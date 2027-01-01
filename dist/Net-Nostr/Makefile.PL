@@ -6,9 +6,9 @@ use ExtUtils::MakeMaker;
 my %runtime_requires = (
     'strictures'         => 2,
     'AnyEvent::HTTP'     => 0,
-    'Net::Nostr::Core'   => '1.003000',
+    'Net::Nostr::Core'   => '1.003001',
     'Net::Nostr::Client' => '1.003000',
-    'Net::Nostr::Relay'  => '1.003000',
+    'Net::Nostr::Relay'  => '1.004000',
 );
 
 my %test_requires = (

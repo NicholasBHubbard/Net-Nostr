@@ -1,4 +1,6 @@
-Unreleased (1.003001)
+1.003001   2027-01-01
+
+  - Raise the minimum supported Perl version from 5.16 to 5.36.
 
   - Normalize decimal event kinds to integers at construction so filters
     match before and after serialization. Reject references (including
@@ -13,10 +15,6 @@ Unreleased (1.003001)
 
   - Skip tags without a first value when matching filters. A flag tag
     no longer interrupts a query or hides a later matching tag.
-
-1.003000   2026-12-25
-
-  - Raise the minimum supported Perl version from 5.16 to 5.36.
 
 1.002003   2026-12-03
 

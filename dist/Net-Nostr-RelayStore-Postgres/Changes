@@ -1,4 +1,4 @@
-Unreleased (0.001000)
+0.001000   2027-01-01
 
   - Share equivalent tag index lookups before applying the scan budget.
     Let PostgreSQL plan a single tag lookup and event join together to

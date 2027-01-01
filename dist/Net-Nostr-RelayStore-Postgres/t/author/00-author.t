@@ -6,7 +6,7 @@ use lib 'lib';
 
 my $module = 'Net::Nostr::RelayStore::Postgres';
 my $file = 'lib/Net/Nostr/RelayStore/Postgres.pm';
-ok(-e $_, "$_ is shipped") for 'Makefile.PL', 'Changes', $file;
+ok(-e $_, "$_ is shipped") for 'Makefile.PL', 'Changes', 'LICENSE', $file;
 pod_file_ok($file);
 pod_coverage_ok($module);
 require Net::Nostr::RelayStore::Postgres;
