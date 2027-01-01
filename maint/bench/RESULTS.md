@@ -129,6 +129,74 @@ insertion path. That workload keeps the seeded topic distribution and
 adds the common and unique tags. With 20,000 events, all three stores
 returned the same ordered history.
 
+## Concurrent writers and readers
+
+With 16 writers and a continuous reader, PostgreSQL committed 5,964
+independent inserts/s, about 4.8 times SQLite's 1,243. PostgreSQL
+needed no insert retries. SQLite led with a single writer. At two
+writers the medians crossed, with considerable variation across trials.
+
+When all writers competed for the same two coordinates and deletions,
+throughput stopped scaling. At 16 writers with a reader, PostgreSQL
+retried 74.6% of transactions and SQLite retried 40.3%. SQLite committed
+652 transactions/s and PostgreSQL committed 565. PostgreSQL kept read
+p95 lower in this case, at 4.60 ms versus 8.95 ms. A losing proposal
+can commit without changing anything. These rates include such commits.
+
+The [concurrent workload](README.md#concurrent-writers-and-readers)
+ran against the stores from `7d6839e` on Linux, Intel Core i7-1355U,
+Perl 5.44.0 and DBI 1.651. SQLite 3.55.0 used DBD::SQLite 1.79 with the
+default delete journal and full synchronization. PostgreSQL 17.12 used
+DBD::Pg 3.16.0 over a local Unix socket with fsync and synchronous commit
+enabled. Both databases used tmpfs. Results depend on host scheduling,
+lock timeouts and retry policy. Disk-backed and remote deployments
+can behave differently.
+
+Each of three trials started each configuration with 1,000 events,
+seed 42 and 100 transactions per writer per phase. A preliminary SQLite
+run exhausted a 32-retry limit. All reported trials used the same
+128-retry budget. All 60 runs passed the history checks. The ordered
+event IDs matched across stores, trials and reader counts at each
+writer count. See [concurrency.csv](concurrency.csv) for the 120 phase
+reports, including conflict rates and final history digests.
+
+The tables show medians of three trials. Alone/s and Mixed/s are commits
+per second with zero and one reader respectively. The remaining columns
+describe runs with one reader. Latencies are milliseconds including
+retries. Reads gives the range of sample counts across trials. A dash
+marks a comparison where at least one trial had fewer than 20 reads.
+Even the larger samples describe short runs on a shared host.
+
+### Independent inserts
+
+| Writers | Store | Alone/s | Mixed/s | Write p95 | Writes retried | Reads | Read p95 | Reads retried |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | SQLite | 4,937 | 3,460 | 0.40 | 0.0% | 1–7 | — | — |
+| 1 | PostgreSQL | 2,295 | 1,891 | 0.72 | 0.0% | 35–65 | 1.54 | 0.0% |
+| 2 | SQLite | 3,856 | 2,914 | 1.57 | 1.0% | 5–8 | — | — |
+| 2 | PostgreSQL | 4,207 | 3,347 | 0.81 | 0.0% | 36–42 | 2.31 | 0.0% |
+| 4 | SQLite | 2,502 | 2,079 | 8.17 | 8.0% | 15–26 | — | — |
+| 4 | PostgreSQL | 5,576 | 5,530 | 0.97 | 0.0% | 36–42 | 2.22 | 0.0% |
+| 8 | SQLite | 1,746 | 1,667 | 19.78 | 19.4% | 29–119 | 18.26 | 44.5% |
+| 8 | PostgreSQL | 5,706 | 5,245 | 1.92 | 0.0% | 45–46 | 3.86 | 0.0% |
+| 16 | SQLite | 1,540 | 1,243 | 41.88 | 45.7% | 212–248 | 17.14 | 38.5% |
+| 16 | PostgreSQL | 6,607 | 5,964 | 4.31 | 0.0% | 71–73 | 4.03 | 0.0% |
+
+### Shared replacements and deletions
+
+| Writers | Store | Alone/s | Mixed/s | Write p95 | Writes retried | Reads | Read p95 | Reads retried |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | SQLite | 1,123 | 790 | 2.28 | 0.0% | 1–46 | — | — |
+| 1 | PostgreSQL | 476 | 314 | 4.82 | 0.0% | 323–445 | 1.20 | 0.0% |
+| 2 | SQLite | 1,568 | 908 | 2.59 | 1.5% | 40–49 | 19.95 | 14.3% |
+| 2 | PostgreSQL | 520 | 483 | 10.29 | 33.0% | 406–421 | 1.38 | 0.0% |
+| 4 | SQLite | 1,856 | 742 | 19.28 | 10.0% | 129–181 | 6.95 | 9.3% |
+| 4 | PostgreSQL | 852 | 778 | 14.24 | 49.8% | 384–532 | 1.66 | 0.0% |
+| 8 | SQLite | 1,528 | 696 | 37.18 | 22.4% | 338–366 | 6.17 | 6.7% |
+| 8 | PostgreSQL | 835 | 649 | 34.50 | 69.6% | 556–619 | 2.91 | 0.0% |
+| 16 | SQLite | 1,363 | 652 | 112.35 | 40.3% | 599–645 | 8.95 | 7.3% |
+| 16 | PostgreSQL | 646 | 565 | 74.35 | 74.6% | 885–1070 | 4.60 | 0.0% |
+
 ## DBI scope
 
 Keep the store implementations separate for now. Net::Nostr and

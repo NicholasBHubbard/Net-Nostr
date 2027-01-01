@@ -46,7 +46,7 @@ sub _with_store {
             $store->deploy_schema;
             return $store;
         };
-        return $code->($open->(), $open->());
+        return $code->($open->(), $open->(), $file);
     }
     die "Unknown backend\n" unless $name eq 'postgres';
     require Net::Nostr::RelayStore::Postgres;
@@ -61,7 +61,7 @@ sub _with_store {
             $store->deploy_schema;
             push @stores, $store;
         }
-        $code->(@stores);
+        $code->(@stores, $schema);
     };
     my $error = $@;
     eval {
