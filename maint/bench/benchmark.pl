@@ -75,8 +75,9 @@ if ($json) {
             qw(operation samples unit units/sec p50_ms p95_ms p99_ms);
         for my $name (sort keys %{$run->{metrics}}) {
             my $m = $run->{metrics}{$name};
-            printf "%-18s %7d %12s %12.1f %10.3f %10.3f %10.3f\n",
-                $name, @{$m}{qw(samples unit per_second p50_ms p95_ms p99_ms)};
+            my $rate = defined $m->{per_second} ? sprintf('%.1f', $m->{per_second}) : 'n/a';
+            printf "%-18s %7d %12s %12s %10.3f %10.3f %10.3f\n",
+                $name, @{$m}{qw(samples unit)}, $rate, @{$m}{qw(p50_ms p95_ms p99_ms)};
         }
     }
 }

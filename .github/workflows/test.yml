@@ -191,7 +191,7 @@ jobs:
 
       - name: Check storage benchmark correctness
         shell: bash
-        run: NOSTR_BENCH_PG_DSN="$NOSTR_TEST_PG_DSN" prove maint/bench/t/bench.t
+        run: NOSTR_BENCH_PG_DSN="$NOSTR_TEST_PG_DSN" prove maint/bench/t/*.t
 
       - name: Stop the PostgreSQL test database
         if: always() && env.NOSTR_TEST_PG_DSN != ''

@@ -16,12 +16,12 @@ sub _now {
 sub _summary {
     my ($values, $units, $unit) = @_;
     my @sorted = sort { $a <=> $b } @$values;
+    die "Missing or negative timing sample\n" unless @sorted && $sorted[0] >= 0;
     my $seconds = 0;
     $seconds += $_ for @sorted;
-    die "Timer resolution insufficient, increase --samples\n" unless $seconds > 0;
     return {
         samples => scalar @sorted, seconds => $seconds, units => $units, unit => $unit,
-        per_second => $units / $seconds,
+        per_second => $seconds ? $units / $seconds : undef,
         map { ("p${_}_ms" => 1000 * $sorted[int((@sorted * $_ - 1) / 100)]) } (50, 95, 99)
     };
 }
@@ -46,7 +46,7 @@ sub _with_store {
             $store->deploy_schema;
             return $store;
         };
-        return $code->($open->(), $open->());
+        return $code->($open->(), $open->(), $file);
     }
     die "Unknown backend\n" unless $name eq 'postgres';
     require Net::Nostr::RelayStore::Postgres;
@@ -61,7 +61,7 @@ sub _with_store {
             $store->deploy_schema;
             push @stores, $store;
         }
-        $code->(@stores);
+        $code->(@stores, $schema);
     };
     my $error = $@;
     eval {
